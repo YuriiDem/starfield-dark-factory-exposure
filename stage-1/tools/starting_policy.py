@@ -21,9 +21,11 @@ def starting_policy(catalog: Catalog, deployments: Iterable[Deployment], book: E
             continue
         for advisory_id, exposure in book.of(deployment.deployment_id).items():
             advisory = catalog.advisories[advisory_id]
-            closer = next((t.version for t in catalog.newer_targets(exposure.package,
-                                                                   exposure.version)
-                           if advisory_id not in t.covered_by), None)
+            index = catalog.index(exposure.package)
+            closer = next((index.versions[t] for t in range(index.newer_than(exposure.version),
+                                                            len(index.versions))
+                           if not any(low <= t < high for low, high
+                                      in index.spans.get(advisory_id, ()))), None)
             if closer is not None:
                 w = weight(deployment.criticality, advisory.severity, advisory.exploited_day,
                            exposure.fix_by, day)

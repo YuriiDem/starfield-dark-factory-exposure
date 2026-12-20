@@ -22,7 +22,7 @@ from .errors import DomainError
 from .exposures import Exposure, ExposureBook
 from .planner import plan_upgrades
 from .risk import fix_by, weight
-from .versions import is_range
+from .versions import inside, is_range
 
 __all__ = ["Fleet", "DomainError"]
 
@@ -121,8 +121,12 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         advisory = Advisory(advisory_id, package, [dict(r) for r in ranges], severity,
                             likelihood, day)
         self.catalog.add_advisory(advisory)
-        for deployment_id in sorted(self.runners.get(package, ())):
-            self._reconcile(self.deployments[deployment_id], day)
+        due = fix_by(day, severity)
+        for deployment_id in sorted(self.runners.get(package, ())):   # only this advisory
+            version = self.deployments[deployment_id].packages[package]
+            if inside(version, advisory.ranges):
+                self.exposures.open_one(Exposure(deployment_id, advisory_id, package, version,
+                                                 day, due))
         self.accept_day(day)
         return advisory.record()
 

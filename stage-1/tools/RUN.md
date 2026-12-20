@@ -7,7 +7,9 @@ run time. Run every command from the `stage-1` folder.
 
     python -m unittest discover -s tests/domain
 
-The tests use only the standard library (Python 3.11 or later). Last run: 34 tests, OK.
+The tests use only the standard library (Python 3.11 or later). Last run: 38 tests, OK.
+`test_indexes.py` checks the planner's target search against a brute force over every newer
+release, on 60 random fleets.
 
 ## Plan quality: `quarter_loss.py`
 
@@ -49,7 +51,7 @@ Largest sizes (`world_1.largest()`): 300 deployments, 100 packages, 600 advisori
 | 2 | 72,378,441 | 183,097,991 | 60.5% |
 | 3 | 124,251,577 | 245,860,043 | 49.5% |
 
-Across all these quarters, the slowest plan took 27 ms in-process.
+Across all these quarters, the slowest plan took 36 ms in-process.
 
 ### How the planner was tuned
 
@@ -75,24 +77,42 @@ exposures that cannot be fixed.
 
 ## Domain timings at the worst data volume: `stress.py`
 
-    python tools/stress.py
+    python tools/stress.py                  # spread: 100 packages x 30 releases
+    python tools/stress.py --skew 30 96     # skew: K packages x N releases each
+    python tools/stress.py --skew 1 2900
 
-This builds spec §2's largest volume, shaped as badly as possible for the planner:
-- 300 deployments, all patched every day, each running 30 packages;
-- 100 packages with 30 releases each (3,000 releases);
-- 600 advisories that cover nearly every release.
+Every shape uses spec §2's limits: 300 deployments, all patched every day, and 600
+advisories.
+- spread: 3,000 releases; each deployment runs 30 packages; the advisories cover nearly every
+  release. This gives 54,000 open exposures and 9,000 candidate (deployment, package) pairs.
+- skew: K packages with N releases each; every deployment runs a random release of each one;
+  every advisory has one random range. This gives 46,000-48,000 open exposures. It is the
+  inspector's reproduction of finding B1.
 
-The result is 54,000 open exposures and 9,000 candidate (deployment, package) pairs. Times
-measured in-process on the development machine while other builds were running:
+The planner's cost follows a pair's held advisories, not the package's releases. Each
+package's release order and advisory spans are indexed once per change (`catalog.index`). The
+best target then comes from a range-minimum sweep (`planner._Scorer`). Publishing an advisory
+tests only that advisory against each deployment running the package.
 
-| call | ms |
-|---|---:|
-| plan (36 or 1,000 slots), best of 8 | 87-95 (single runs 120-290 under load) |
-| summary | 17 |
-| first page of 500 exposures (sorts all 54,000, then cached) | 13 |
-| later page of 500 / one team's page | 0.5 / 1.2 |
-| scan of 30 packages | 0.9 |
-| advisory opening exposures on 90 deployments | 7.6 |
-| `to_state` / `from_state` (54,000 exposures) | 26 / 400 |
+Measured in-process on the development machine, with other seats' builds running. Each
+figure is the fastest of 5 or 20 runs, with the slowest in brackets.
 
-Real quarters are much lighter: their slowest plan was 27 ms.
+| call | spread 100x30 | skew 30x96 | skew 10x290 | skew 1x2900 |
+|---|---:|---:|---:|---:|
+| plan, 1,000 slots | 97 (102) | 101 (245) | 93 (105) | 90 (94) |
+| plan, 36 slots | 93 (94) | 101 (114) | 94 (104) | 94 (101) |
+| release, then plan (index rebuilt) | 103 (110) | 114 (126) | 105 (112) | 104 (108) |
+| publish an advisory (90 / 300 runners) | 0.1 (0.3) | 0.4 (0.8) | 0.4 (0.6) | 0.4 (1.5) |
+| summary | 18 | 19 | 18 | 19 |
+| first page of 500 exposures (sort, then cached) | 15 | 18 | 16 | 8 |
+| `to_state` / `from_state` | 31 / 381 | 26 / 405 | 28 / 406 | 26 / 410 |
+
+Before the fix (c6e91df), on the same shapes:
+- plan: about 90 ms (spread), 0.9-1.35 s (30x96), 2.2-2.7 s (10x290), about 20 s (1x2900);
+- advisory publish with 90 runners: 44 ms.
+
+Measured back to back on this machine, the spread plan took 95 ms (min of 10) before the fix
+and 93-99 ms after it.
+
+The fix changed no plan: the loss tables above came out identical on every seed after it.
+Real quarters are much lighter than these shapes: their slowest plan was 36 ms.

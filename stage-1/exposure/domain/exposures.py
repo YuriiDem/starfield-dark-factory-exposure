@@ -69,6 +69,11 @@ class ExposureBook:
         if not held:
             del self.open[deployment_id]
 
+    def open_one(self, exposure: Exposure) -> None:
+        """Open a new exposure (the caller checked the pair holds and was not open)."""
+        self.open.setdefault(exposure.deployment_id, {})[exposure.advisory_id] = exposure
+        self._order = None
+
     def restore(self, exposure: Exposure) -> None:
         """Put back an exposure read from a state document."""
         if exposure.closed_day is None:
