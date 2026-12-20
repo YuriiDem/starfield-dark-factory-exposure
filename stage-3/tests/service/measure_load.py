@@ -4,8 +4,8 @@
 
 1. Plays the largest quarter `world_1.largest()` allows through the challenge's simulator of
    `<stage>` (`world_<stage>.py`) and reports the slowest response.
-2. Sends 50 requests at a time (reads and writes mixed) on top of that state and reports the
-   latency spread.
+2. Sends 50 requests at a time (reads and writes mixed; from stage 3 on, half the reads ask
+   for an earlier day with `as_of`) on top of that state and reports the latency spread.
 3. With a container name: kills the container (SIGKILL), starts it, and reports the time to
    the first healthy response and whether the export is unchanged.
 """
@@ -37,7 +37,7 @@ def play_quarter(base_url: str, world, sizes: dict) -> dict:
     return {"result": result, "world": played}
 
 
-def burst(base_url: str, played, rounds: int = 20) -> dict:
+def burst(base_url: str, played, rounds: int = 20, past_reads: bool = False) -> dict:
     """Phase 2: batches of 50 requests released together by a barrier, over one shared
     connection pool, as the challenge's checks send them."""
     ops, feed, scanner = played.ops, played.feed, played.scanner
@@ -46,15 +46,19 @@ def burst(base_url: str, played, rounds: int = 20) -> dict:
     client = httpx.Client(base_url=base_url, timeout=5,
                           limits=httpx.Limits(max_connections=100))
 
+    def past(index: int) -> dict:
+        return {"as_of": (index * 37) % (day + 1)} if past_reads and index % 2 else {}
+
     def request(index: int) -> httpx.Response:
         kind, deployment = index % 5, deployments[index % len(deployments)]
         if kind == 0:
-            return client.get("/exposures", params={"limit": 500},
+            return client.get("/exposures", params={"limit": 500, **past(index)},
                               headers={"Authorization": f"Bearer {ops}"})
         if kind == 1:
-            return client.get("/summary", headers={"Authorization": f"Bearer {ops}"})
+            return client.get("/summary", params=past(index),
+                              headers={"Authorization": f"Bearer {ops}"})
         if kind == 2:
-            return client.get(f"/deployments/{deployment}",
+            return client.get(f"/deployments/{deployment}", params=past(index),
                               headers={"Authorization": f"Bearer {ops}"})
         if kind == 3:
             packages = [{**played.named(p), "version": v} for p, v in
@@ -112,10 +116,10 @@ def main() -> None:
     base_url, folder, stage = sys.argv[1], sys.argv[2], sys.argv[3]
     sys.path.insert(0, folder)
     world = importlib.import_module(f"world_{stage}")
-    sizes = importlib.import_module("world_1").largest()
+    sizes = (world if hasattr(world, "largest") else importlib.import_module("world_1")).largest()
     quarter = play_quarter(base_url, world, sizes)
     print("quarter:", quarter["result"], flush=True)
-    print("burst:", burst(base_url, quarter["world"]), flush=True)
+    print("burst:", burst(base_url, quarter["world"], past_reads=int(stage) >= 3), flush=True)
     if len(sys.argv) > 4:
         print("restart:", kill_and_start(base_url, sys.argv[4]), flush=True)
 
