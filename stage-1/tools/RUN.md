@@ -7,7 +7,7 @@ run time. Run every command from the `stage-1` folder.
 
     python -m unittest discover -s tests/domain
 
-The tests use only the standard library (Python 3.11 or later). Last run: 38 tests, OK.
+The tests use only the standard library (Python 3.11 or later). Last run: 40 tests, OK.
 `test_indexes.py` checks the planner's target search against a brute force over every newer
 release, on 60 random fleets.
 
@@ -51,7 +51,7 @@ Largest sizes (`world_1.largest()`): 300 deployments, 100 packages, 600 advisori
 | 2 | 72,378,441 | 183,097,991 | 60.5% |
 | 3 | 124,251,577 | 245,860,043 | 49.5% |
 
-Across all these quarters, the slowest plan took 36 ms in-process.
+Across all these quarters, the slowest plan took 51 ms in-process (machine loaded).
 
 ### How the planner was tuned
 
@@ -99,13 +99,33 @@ figure is the fastest of 5 or 20 runs, with the slowest in brackets.
 
 | call | spread 100x30 | skew 30x96 | skew 10x290 | skew 1x2900 |
 |---|---:|---:|---:|---:|
-| plan, 1,000 slots | 97 (102) | 101 (245) | 93 (105) | 90 (94) |
-| plan, 36 slots | 93 (94) | 101 (114) | 94 (104) | 94 (101) |
-| release, then plan (index rebuilt) | 103 (110) | 114 (126) | 105 (112) | 104 (108) |
-| publish an advisory (90 / 300 runners) | 0.1 (0.3) | 0.4 (0.8) | 0.4 (0.6) | 0.4 (1.5) |
-| summary | 18 | 19 | 18 | 19 |
-| first page of 500 exposures (sort, then cached) | 15 | 18 | 16 | 8 |
-| `to_state` / `from_state` | 31 / 381 | 26 / 405 | 28 / 406 | 26 / 410 |
+| plan, 1,000 slots | 97 (110) | 101 (245) | 93 (105) | 97 (106) |
+| plan, 36 slots | 97 (116) | 101 (114) | 94 (104) | 97 (113) |
+| release, then plan (index rebuilt) | 101 (107) | 114 (126) | 105 (112) | 107 (110) |
+| publish an advisory (90 / 300 runners) | 0.2 (2.0) | 0.4 (0.8) | 0.4 (0.6) | 0.7 (2.6) |
+| summary (running totals) | < 0.05 | < 0.05 | < 0.05 | < 0.05 |
+| first page of 500 exposures (first sort after build) | 13 | 18 | 16 | 6 |
+| later page of 500 / one team / one deployment | 0.7 / 0.3 / 0.1 | | | 0.4 / 0.2 / 0.1 |
+| a scan that opens or closes 180 exposures, then a page of 500 | 4.3 (23) | | | 1.0 (4.6) |
+| `to_state` / `from_state` | 36 / 457 | 26 / 405 | 28 / 406 | 35 / 527 |
+
+The 30x96 and 10x290 columns come from the B1 fix (0f3f7ba). The other two columns were
+measured again after the B3 fix.
+
+The summary keeps running totals per fix-by day (`ledger.RiskLedger`), updated when an
+exposure opens or closes, when an advisory is flagged exploited and when a criticality
+changes. A summary call then costs the number of distinct fix-by days, not the number of
+exposures. Before (0f3f7ba): 17-19 ms per call at 46,000-54,000 exposures, about 35 ms over
+HTTP. `test_ledger.py` compares the totals with a full recount of spec §11 after every step of
+40 random histories of releases, advisories, scans, flags, changes and day advances,
+including after a `to_state`/`from_state` round trip.
+
+The other read paths:
+- The sorted list of open exposures is kept current as exposures open and close. It is no
+  longer re-sorted after each write; it is sorted only on its first use after a
+  `from_state`.
+- A team's or one deployment's listing walks only those deployments' exposures, not the whole
+  fleet.
 
 Before the fix (c6e91df), on the same shapes:
 - plan: about 90 ms (spread), 0.9-1.35 s (30x96), 2.2-2.7 s (10x290), about 20 s (1x2900);
@@ -115,4 +135,6 @@ Measured back to back on this machine, the spread plan took 95 ms (min of 10) be
 and 93-99 ms after it.
 
 The fix changed no plan: the loss tables above came out identical on every seed after it.
-Real quarters are much lighter than these shapes: their slowest plan was 36 ms.
+The B3 fix changed no plan either: the same loss again on seeds 1-8 and largest 1-3.
+Real quarters are much lighter than these shapes: their slowest plan was 51 ms, measured
+while the machine was loaded.

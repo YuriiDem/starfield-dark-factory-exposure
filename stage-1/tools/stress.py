@@ -108,9 +108,18 @@ def main() -> None:
     timed("list 500 (first page)", lambda: fleet.list_exposures(limit=500))
     timed("list 500 after the middle", lambda: fleet.list_exposures(limit=500,
                                                                     after=("d150", "A")))
+    timed("list 500, one team", lambda: fleet.list_exposures(team_id="t07", limit=500),
+          repeat=5)
+    timed("list 500, one deployment", lambda: fleet.list_exposures(deployment_id="d150",
+                                                                   limit=500), repeat=5)
     scanned = [(p, fleet.catalog.index(p).versions[0])
                for p in sorted(fleet.deployments["d000"].packages)]
     timed("scan of d000 (all its packages)", lambda: fleet.scan("d000", next(days), scanned), repeat=5)
+    newest = [(p, fleet.catalog.index(p).versions[-1]) for p, _ in scanned]
+    flip = itertools.cycle((newest, scanned))     # closes, then reopens, all its exposures
+    timed("scan of d000 that changes, then list 500", lambda: (
+        fleet.scan("d000", next(days), next(flip)), fleet.list_exposures(limit=500)), repeat=6)
+    timed("summary after those scans", fleet.summary, repeat=5)
     state = {}
     timed("to_state", lambda: state.update(fleet.to_state()))
     timed("from_state", lambda: Fleet.from_state(state))

@@ -178,6 +178,36 @@ class ListTest(FleetTest):
         self.assertRefused(404, "not_found", self.f.list_exposures, deployment_id="d9")
 
 
+class ListAgainstBruteForceTest(FleetTest):
+    def test_every_filter_and_page_while_exposures_open_and_close(self):
+        import random  # pylint: disable=import-outside-toplevel
+        rng = random.Random(9)
+        f = fleet(deployments=[(f"d{i}", f"t{i % 3}", 1, [0]) for i in range(9)])
+        versions = [f"1.{m}.0" for m in range(6)]
+        for v in versions:
+            f.release("p", v, 0)
+        for n in range(12):
+            low = rng.randrange(5)
+            f.advise(f"A{n}", "p", [{"introduced": versions[low], "fixed": versions[low + 1]}],
+                     50, 10, 0)
+        for step in range(150):
+            f.scan(f"d{rng.randrange(9)}", 0, [("p", rng.choice(versions))])
+            everything = sorted((e.deployment_id, e.advisory_id)
+                                for e in f.exposures.all_open())
+            team, one = f"t{rng.randrange(3)}", f"d{rng.randrange(9)}"
+            after = rng.choice([None, (f"d{rng.randrange(10)}", f"A{rng.randrange(13)}")]
+                               + everything[:1])
+            limit = rng.randint(1, 6)
+            for kwargs, keep in (({}, lambda p: True),
+                                 ({"team_id": team}, lambda p: f.team_of(p[0]) == team),
+                                 ({"deployment_id": one}, lambda p: p[0] == one)):
+                want = [p for p in everything if keep(p) and (after is None or p > after)]
+                got = f.list_exposures(limit=limit, after=after, **kwargs)
+                self.assertEqual([(r["deployment_id"], r["advisory_id"])
+                                  for r in got["exposures"]], want[:limit], (step, kwargs))
+                self.assertEqual(got["has_more"], len(want) > limit, (step, kwargs))
+
+
 class SummaryTest(FleetTest):
     def test_weights(self):
         f = fleet()                                   # d1 criticality 3, d2 criticality 5

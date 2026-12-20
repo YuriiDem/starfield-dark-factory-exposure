@@ -14,6 +14,8 @@ Contract with the HTTP layer (stage-1-plan.md, "Interface"):
 from __future__ import annotations
 
 import bisect
+import itertools
+from typing import Iterator
 
 from . import state as state_document
 from .catalog import Advisory, Catalog
@@ -21,7 +23,7 @@ from .deployments import Deployment
 from .errors import DomainError
 from .exposures import Exposure, ExposureBook
 from .planner import plan_upgrades
-from .risk import fix_by, weight
+from .risk import EXPLOITED_FACTOR, fix_by
 from .versions import inside, is_range
 
 __all__ = ["Fleet", "DomainError"]
@@ -34,7 +36,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.team_ids = list(team_ids)
         self.deployments = {d.deployment_id: d for d in deployments}
         self.catalog = Catalog()
-        self.exposures = ExposureBook()
+        self.exposures = ExposureBook(self._base_of)
         self.runners: dict[str, set[str]] = {}       # package -> deployments running it
         self.plans: dict[int, dict] = {}
         self.scans: list[dict] = []                  # every scan, in order
@@ -42,6 +44,9 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.planner = plan_upgrades                 # tools swap in a reference policy
         self._highest = 0
         self._team_ids = set(team_ids)
+        self._team_deployments: dict[str, list[str]] = {t: [] for t in team_ids}
+        for deployment_id in sorted(self.deployments):     # a team's, in id order
+            self._team_deployments[self.deployments[deployment_id].team_id].append(deployment_id)
 
     # ---- construction and transfer ----------------------------------------------------
 
@@ -140,6 +145,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                               f"advisory {advisory_id} was flagged on day "
                               f"{advisory.exploited_day}")
         advisory.exploited_day = day
+        self.exposures.rebase(self.exposures.of_advisory(advisory_id))
         self.accept_day(day)
         return advisory.record()
 
@@ -180,6 +186,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.check_day(day)
         if criticality is not None:
             deployment.criticality = criticality
+            self.exposures.rebase(list(self.exposures.of(deployment_id).values()))
         if windows is not None:
             deployment.windows = list(windows)
         self.changes.append({"deployment_id": deployment_id, "day": day,
@@ -218,16 +225,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     def summary(self) -> dict:
         """-> {"day", "open_exposures", "overdue", "exploited_open", "risk"} (spec §11)."""
-        day, count, overdue, exploited, risk = self._highest, 0, 0, 0, 0
-        for exposure in self.exposures.all_open():
-            advisory = self.catalog.advisories[exposure.advisory_id]
-            count += 1
-            overdue += day > exposure.fix_by
-            exploited += advisory.exploited_day is not None
-            risk += weight(self.deployments[exposure.deployment_id].criticality,
-                           advisory.severity, advisory.exploited_day, exposure.fix_by, day)
-        return {"day": day, "open_exposures": count, "overdue": overdue,
-                "exploited_open": exploited, "risk": risk}
+        return {"day": self._highest, **self.exposures.ledger.totals(self._highest)}
 
     def list_exposures(self, team_id: str | None = None, deployment_id: str | None = None,
                        limit: int = 100, after: tuple[str, str] | None = None) -> dict:
@@ -239,19 +237,28 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 not self.has_deployment(deployment_id)
                 or (team_id is not None and self.team_of(deployment_id) != team_id)):
             raise DomainError(404, "not_found", f"no deployment {deployment_id}")
-        order = self.exposures.ordered()
-        start = 0 if after is None else bisect.bisect_right(order, tuple(after))
-        rows, has_more = [], False
-        for pair in order[start:]:
-            d = pair[0]
-            if (deployment_id is not None and d != deployment_id) or \
-                    (team_id is not None and self.deployments[d].team_id != team_id):
-                continue
-            if len(rows) == limit:
-                has_more = True
-                break
-            rows.append(self._exposure_row(self.exposures.get(*pair)))
-        return {"exposures": rows, "has_more": has_more}
+        after = None if after is None else tuple(after)
+        if deployment_id is not None:
+            pairs = self._pairs_of([deployment_id], after)
+        elif team_id is not None:
+            pairs = self._pairs_of(self._team_deployments[team_id], after)
+        else:
+            order = self.exposures.ordered()
+            start = 0 if after is None else bisect.bisect_right(order, after)
+            pairs = itertools.islice(order, start, None)
+        page = list(itertools.islice(pairs, limit + 1))
+        return {"exposures": [self._exposure_row(self.exposures.get(*p)) for p in page[:limit]],
+                "has_more": len(page) > limit}
+
+    def _pairs_of(self, deployment_ids: list[str],
+                  after: tuple[str, str] | None) -> Iterator[tuple[str, str]]:
+        """The open (deployment, advisory) pairs of `deployment_ids` (sorted), after `after`.
+        Costs the exposures of the deployments listed, not of the fleet."""
+        start = 0 if after is None else bisect.bisect_left(deployment_ids, after[0])
+        for deployment_id in deployment_ids[start:]:
+            for advisory_id in sorted(self.exposures.of(deployment_id)):
+                if after is None or (deployment_id, advisory_id) > after:
+                    yield deployment_id, advisory_id
 
     # ---- internals --------------------------------------------------------------------
 
@@ -277,6 +284,14 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             deployment.deployment_id, holding, day,
             lambda advisory_id, opened: fix_by(
                 opened, self.catalog.advisories[advisory_id].severity))
+
+    def _base_of(self, exposure: Exposure) -> tuple[int, bool]:
+        """(base weight, exploited) of an open exposure for the summary's ledger: criticality
+        x severity x the exploitation factor, without the overdue factor."""
+        advisory = self.catalog.advisories[exposure.advisory_id]
+        exploited = advisory.exploited_day is not None
+        return (self.deployments[exposure.deployment_id].criticality * advisory.severity
+                * (EXPLOITED_FACTOR if exploited else 1)), exploited
 
     def _exposure_row(self, exposure: Exposure) -> dict:
         advisory = self.catalog.advisories[exposure.advisory_id]
