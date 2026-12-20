@@ -1,0 +1,174 @@
+# Exposure — stage 2
+
+The HTTP service of `challenges/exposure/spec/stage-1.md` and `stage-2.md`. It tracks which
+software each deployment runs, in four ecosystems (`plain`, `wren`, `heron`, `crane`), which
+advisories it is exposed to, yanked releases and frozen deployments. It makes a daily patch
+plan in which upgrades of one package to one version share a slot, and it serves an
+operations dashboard at `/dashboard`. Python 3.12 standard library only: the image installs
+nothing and needs no network at run time.
+
+## Build and start
+
+From this folder (`stage-2/`):
+
+```sh
+docker build -t exposure-stage-2 .
+docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-2
+curl http://localhost:8080/health        # {"status":"ok"} once ready
+```
+
+Then open <http://localhost:8080/dashboard> in a browser and enter the ops token.
+
+The state lives in `/data` inside the container (override with `-e EXPOSURE_DATA=<folder>`).
+It survives `docker restart`, including a kill that gives the process no time to shut down.
+To keep the state across separate containers, mount a volume there: `-v exposure-data:/data`.
+
+Without Docker (Python 3.12+), from this folder:
+
+```sh
+PORT=8080 EXPOSURE_DATA=./data python -m exposure
+```
+
+## Tests
+
+```sh
+python -m pytest tests          # needs pytest; the service itself needs nothing
+```
+
+- `tests/service/` checks the HTTP layer (routing, callers, validation, check order, retries,
+  tokens, durability, export/import including stage-1 documents, yanks, freezes, the server)
+  against a stand-in fleet. `test_dashboard.py` drives the dashboard in Chromium through
+  Playwright and is skipped when Playwright is not installed
+  (`pip install playwright && python -m playwright install chromium`).
+- `tests/domain/` checks the domain engine.
+
+## Layout
+
+| Path | What it holds |
+|---|---|
+| `exposure/__main__.py` | Start-up: reads `PORT` and `EXPOSURE_DATA`, rebuilds the state, serves |
+| `exposure/service/server.py` | Threaded HTTP/1.1 server (keep-alive, JSON bodies) |
+| `exposure/service/app.py` | The request pipeline and the `/health`, `/_test/*` endpoints |
+| `exposure/service/endpoints.py` | Each endpoint: allowed callers, path ids, validator, action |
+| `exposure/service/validation.py` | Validation of bodies, headers and queries |
+| `exposure/service/tokens.py` | Bearer tokens and the caller each acts as |
+| `exposure/service/retries.py` | Completed responses per caller and `Idempotency-Key` |
+| `exposure/service/journal.py` | Durable storage: base document, journal, checkpoints |
+| `exposure/service/state.py` | The whole state and its export/import document |
+| `exposure/service/dashboard/` | The dashboard page, script and stylesheet, served at `/dashboard` |
+| `exposure/domain/` | The domain engine: versions, fleet, exposures, risk, plans |
+
+## How a request is handled
+
+1. Route: unknown path `404 not_found`, known path with another method
+   `405 method_not_allowed`.
+2. `Authorization: Bearer <token>`: missing or unknown `401 unauthenticated`.
+3. Caller rights: `403 forbidden` (feed: releases, yanks, advisories, exploited flags; scanner:
+   scans; team: its own deployments, exposures and freezes; ops: plans, changes, freezes,
+   tokens and every read).
+4. Path ids: unknown, or another team's deployment to a team, `404 not_found`.
+5. Body, then `Idempotency-Key` (1 to 200 characters): `422 validation_failed`. Then the
+   deployment a freeze names: unknown, or another team's to a team, `404 not_found`.
+6. Repeated key: same path and equal JSON body returns the first response, status and body;
+   otherwise `409 idempotency_key_reuse`.
+7. `409 stale_time` for a `day` below the highest accepted day, then the state checks.
+
+Every response from step 6 on is recorded under (caller, key). Callers are `feed`, `scanner`,
+`ops` and each team, so keys survive a new token.
+
+## Durability
+
+`/data` holds three files:
+
+- `base.json`: the state document of the last reset or import.
+- `journal.log`: one JSON line per completed POST since then, with the request and its response.
+- `checkpoint.json`: the fleet and tokens as of a journal line, written every 1,000 lines.
+
+No response is sent before its journal line has been `fsync`ed. Concurrent requests share one
+`fsync` (group commit). In the container a forked child writes the checkpoint from a
+copy-on-write snapshot, so the service holds its lock only for the fork, 2–4 ms measured.
+Without fork it uses a background thread. On start the service loads the base and the
+checkpoint, replays the journal lines after the checkpoint through the same domain calls,
+and drops a torn last line. That line was never answered.
+
+## Measured limits (spec §2)
+
+Measured against the image run with `--cpus=2 --memory=3g`, on a Windows 11 / Docker Desktop
+laptop that other agents were also using. Unless a row says otherwise, the client is Python
+on the host, going through Docker Desktop's port proxy.
+
+| What | Measured | Limit |
+|---|---|---|
+| Largest stage-2 quarter (`world_2.make_quarter(11, **world_1.largest())`: 300 deployments, 20 teams, 100 packages in four ecosystems, 600 advisories, 180 days; 12,317 requests, one at a time; `measure_load.py … 2`) | slowest response 0.156 s on a quiet run, whole quarter 117 s. While the machine was busy with other load, single requests reached 0.5–0.95 s. | 1 s per request |
+| 1,000 requests in batches of 50 released together (exposure pages of 500, summary, deployment, scans, releases) on that state, client in a container on the same Docker network | p50 0.115–0.125 s, p99 0.15–0.32 s, max 0.157–0.342 s (three runs) | 1 s per request |
+| The same batches with the client on the host, through the port proxy | max 0.141–0.604 s | 1 s per request |
+| 50 advisory publishes released together, 4 rounds, on 300 deployments × 30 of 100 packages × 30 releases (`measure_publish.py`) | p50 0.211 s, p99 0.457 s, max 0.459 s | 1 s per request |
+| 50 mixed requests released together (exposure pages, summary, scans, releases, publishes), 4 rounds, same fleet | p50 0.174 s, max 0.337 s | 1 s per request |
+| `docker kill -s KILL`, then `docker start`, with 11,271 journal lines | healthy after 1.85 s, export unchanged | 60 s, every sent response stays true |
+| In the container at full stage-2 volume: `to_state`, encoding, fork | 100–160 ms, 60–75 ms, 2–4 ms | — |
+| `fsync` of one journal line in the container | 2.3 ms | — |
+
+Reproduce:
+
+```sh
+docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-2
+python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test 2 exposure-load
+python tests/service/measure_publish.py http://127.0.0.1:18080
+```
+
+## Export and import
+
+`GET /_test/export` returns `{"format": "exposure-state", "version": 2, "fleet": ...,
+"tokens": ..., "retries": ..., "digest": ...}`. `digest` is the SHA-256 of the canonical JSON
+of the other fields. `POST /_test/import` refuses anything whose format, version, digest or
+structure does not hold (`422`, nothing changes). It replaces the whole state: fleet, tokens
+held and ever held, completed responses and the highest accepted day.
+
+It also accepts a document exported by the stage-1 service (`"version": 1`, same envelope and
+digest). Every package in it is in `plain`, there are no yanks or freezes, and the quarter
+goes on from the exported day. Completed responses are kept byte for byte, so a retry of a
+request made before the export gets exactly the stage-1 answer.
+
+## Dashboard
+
+`GET /dashboard` needs no token. It serves `index.html`, `dashboard.js` and `dashboard.css`
+from `exposure/service/dashboard/`, all from this service. A Content-Security-Policy of
+`default-src 'self'` keeps the page from loading anything from another host.
+
+- Enter the ops token and press **Open** (or Enter). The page reads `GET /summary` and
+  `GET /exposures?limit=50[&ecosystem=…]`. The token goes only in the `Authorization`
+  header, never in a URL.
+- The five summary figures are shown as plain decimal integers, exactly as the service sent
+  them. Below them are the first 50 open exposures in the service's order: deployment,
+  advisory, `ecosystem package`, version, fix-by day, and the state (`exploited`, else
+  `overdue`, else `open`).
+- **Ecosystem** filters the rows at once. **Refresh** reads again with the opened token and the
+  current filter.
+- A token that is not the ops token, or any failed read, shows only an error message. Every
+  figure and row is hidden and cleared, and a later successful read hides the error.
+- There are empty, loading and error states. The layout is responsive: on narrow screens
+  each row becomes a card. The page is keyboard usable, its form controls are labelled, and
+  all text is inserted as text, never as HTML.
+
+Element ids for checks (`data-testid`): `dashboard-token`, `dashboard-open`,
+`dashboard-refresh`, `dashboard-error`, `summary-day`, `summary-open-exposures`,
+`summary-overdue`, `summary-exploited-open`, `summary-risk`, `exposures-ecosystem`,
+`exposures` (its children are the rows), `exposure-{deployment_id}/{advisory_id}` and its
+`-package`, `-version`, `-due` and `-state` cells.
+
+## Readings of the spec (conductor decisions D1-D17 and E1-E10, plus these)
+
+- A JSON body with the same field twice, `NaN`/`Infinity`, or a body that is not UTF-8 is
+  `422 validation_failed`.
+- Path ids are percent-decoded. A path id that does not match the id pattern is simply unknown
+  (`404`).
+- The `Authorization` scheme `Bearer` is matched case-insensitively (`bearer x` works).
+  Any other scheme counts as a missing token (`401`).
+- `POST /tokens` checks `stale_time`, then the team (`404`), then `token_taken` (`409`).
+- Before the first reset the service has no callers: every API request is `401`.
+- `ecosystem` must be a string naming one of the four ecosystems. `null`, other types and
+  other names are `422`. A version longer than 64 characters is `422` in every ecosystem.
+- `POST /yanks` is validated like `POST /releases`. `unknown_release` and `already_yanked`
+  are state checks, after `stale_time`.
+- `POST /freezes`: `from` must be at least `day`, and `until` at least `from`. Overlapping
+  freezes are allowed. A team's keys are the team's, whichever token it uses.
