@@ -104,20 +104,16 @@ on the host, going through Docker Desktop's port proxy.
 
 | What | Measured | Limit |
 |---|---|---|
-| Largest stage-2 quarter (`world_2.make_quarter(11, **world_1.largest())`: 300 deployments, 20 teams, 100 packages in four ecosystems, 600 advisories, 180 days; 12,317 requests, one at a time; `measure_load.py … 2`) | slowest response 0.156 s on a quiet run, whole quarter 117 s. While the machine was busy with other load, single requests reached 0.5–0.95 s. | 1 s per request |
-| 1,000 requests in batches of 50 released together (exposure pages of 500, summary, deployment, scans, releases) on that state, client in a container on the same Docker network | p50 0.115–0.125 s, p99 0.15–0.32 s, max 0.157–0.342 s (three runs) | 1 s per request |
-| The same batches with the client on the host, through the port proxy | max 0.141–0.604 s | 1 s per request |
-| 50 advisory publishes released together, 4 rounds, on 300 deployments × 30 of 100 packages × 30 releases (`measure_publish.py`) | p50 0.211 s, p99 0.457 s, max 0.459 s | 1 s per request |
-| 50 mixed requests released together (exposure pages, summary, scans, releases, publishes), 4 rounds, same fleet | p50 0.174 s, max 0.337 s | 1 s per request |
-| `docker kill -s KILL`, then `docker start`, with 11,271 journal lines | healthy after 1.85 s, export unchanged | 60 s, every sent response stays true |
-| In the container at full stage-2 volume: `to_state`, encoding, fork | 100–160 ms, 60–75 ms, 2–4 ms | — |
-| `fsync` of one journal line in the container | 2.3 ms | — |
+| Largest stage-3 quarter (`world_3.make_quarter(11, **world_3.largest())`, profile standard: 300 deployments, 20 teams, 100 packages with requirements, 600 advisories, 180 days), played and then audited including reads of the past; 23,963 requests, one at a time (`measure_load.py … 3`) | audit passes; whole run 227 s; slowest response 0.908 s on one run and 0.468 s on another. The slow requests are all `POST /plans` (306–468 ms over HTTP), which is the planner's cost (reported to Builder B). | 1 s per request |
+| 1,000 requests in batches of 50 released together on that state (exposure pages of 500, summary, deployment, half of those reads with `as_of`; scans, releases) | p50 0.153 s, p99 0.314 s, max 0.359 s | 1 s per request |
+| `docker kill -s KILL`, then `docker start`, with 12,961 journal lines and 180 days of history | healthy after 4.8 s, export unchanged | 60 s, every sent response stays true |
+| Stage 2 figures on this code (from the stage-2 folder): 50 concurrent publishes max 0.459 s; checkpoint fork 2–4 ms; `fsync` 2.3 ms | — | — |
 
 Reproduce:
 
 ```sh
-docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-2
-python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test 2 exposure-load
+docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-3
+python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test 3 exposure-load
 python tests/service/measure_publish.py http://127.0.0.1:18080
 ```
 
