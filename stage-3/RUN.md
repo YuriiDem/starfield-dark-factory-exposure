@@ -1,19 +1,24 @@
-# Exposure — stage 2
+# Exposure — stage 3
 
-The HTTP service of `challenges/exposure/spec/stage-1.md` and `stage-2.md`. It tracks which
-software each deployment runs, in four ecosystems (`plain`, `wren`, `heron`, `crane`), which
-advisories it is exposed to, yanked releases and frozen deployments. It makes a daily patch
-plan in which upgrades of one package to one version share a slot, and it serves an
-operations dashboard at `/dashboard`. Python 3.12 standard library only: the image installs
+The HTTP service of `challenges/exposure/spec/stage-1.md`, `stage-2.md` and `stage-3.md`.
+
+- **What it tracks:** which software each deployment runs, in four ecosystems (`plain`,
+  `wren`, `heron`, `crane`), which advisories it is exposed to, and through which top-level
+  packages (`via`). It also tracks yanked releases and frozen deployments.
+- **Plans:** a daily patch plan that keeps every requirement between packages holding.
+  Upgrades of one package to one version share a slot.
+- **The past:** exposures, the summary and deployments can be read as they stood at the end
+  of an earlier day (`as_of`).
+- **Dashboard:** an operations dashboard at `/dashboard`. Python 3.12 standard library only: the image installs
 nothing and needs no network at run time.
 
 ## Build and start
 
-From this folder (`stage-2/`):
+From this folder (`stage-3/`):
 
 ```sh
-docker build -t exposure-stage-2 .
-docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-2
+docker build -t exposure-stage-3 .
+docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-3
 curl http://localhost:8080/health        # {"status":"ok"} once ready
 ```
 
@@ -124,10 +129,16 @@ of the other fields. `POST /_test/import` refuses anything whose format, version
 structure does not hold (`422`, nothing changes). It replaces the whole state: fleet, tokens
 held and ever held, completed responses and the highest accepted day.
 
-It also accepts a document exported by the stage-1 service (`"version": 1`, same envelope and
-digest). Every package in it is in `plain`, there are no yanks or freezes, and the quarter
-goes on from the exported day. Completed responses are kept byte for byte, so a retry of a
-request made before the export gets exactly the stage-1 answer.
+It also accepts documents exported by the stage-2 service (`"version": 2`) and the stage-1
+service (`"version": 1`), which use the same envelope and digest.
+
+- **Stage-2 document:** releases require nothing and ecosystems are kept. The past can be read
+  only from the document's highest day on. An earlier `as_of` is `422`, and at that day the
+  imported state is what is shown.
+- **Stage-1 document:** every package is in `plain`, and there are no yanks or freezes.
+
+Either way the quarter goes on from the exported day. Completed responses are kept byte for
+byte, so a retry of a request made before the export gets exactly the earlier answer.
 
 ## Dashboard
 
@@ -154,9 +165,10 @@ Element ids for checks (`data-testid`): `dashboard-token`, `dashboard-open`,
 `dashboard-refresh`, `dashboard-error`, `summary-day`, `summary-open-exposures`,
 `summary-overdue`, `summary-exploited-open`, `summary-risk`, `exposures-ecosystem`,
 `exposures` (its children are the rows), `exposure-{deployment_id}/{advisory_id}` and its
-`-package`, `-version`, `-due` and `-state` cells.
+`-package`, `-version`, `-due` and `-state` cells. Each row also shows the exposure's
+top-level packages in a `-via` cell (an extra, decision F6).
 
-## Readings of the spec (conductor decisions D1-D17 and E1-E10, plus these)
+## Readings of the spec (conductor decisions D1-D17, E1-E10 and F1-F7, plus these)
 
 - A JSON body with the same field twice, `NaN`/`Infinity`, or a body that is not UTF-8 is
   `422 validation_failed`.
@@ -172,3 +184,12 @@ Element ids for checks (`data-testid`): `dashboard-token`, `dashboard-open`,
   are state checks, after `stale_time`.
 - `POST /freezes`: `from` must be at least `day`, and `until` at least `from`. Overlapping
   freezes are allowed. A team's keys are the team's, whichever token it uses.
+- `requires` on a release: a list of at most 10 objects of exactly `package` and `range`.
+  Each names another package of the release's ecosystem, at most once, with a range checked
+  as an advisory's range in that ecosystem. `null`, other types and unknown fields are `422`.
+  `POST /yanks` takes no `requires`.
+- `as_of` is written in decimal digits (`0`, `7`, `007`). A sign, a fraction, an empty value or
+  a repeated `as_of` is `422`. So is a day below the history's first day (0, or the highest
+  day of an imported stage-2 document) or above the highest accepted day. It is checked after
+  `deployment_id`, `limit`, `after` and `ecosystem`. A team may read its own deployments and
+  exposures as of a day. `GET /summary` stays ops only.
