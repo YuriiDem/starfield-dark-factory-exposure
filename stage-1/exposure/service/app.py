@@ -27,10 +27,11 @@ from .endpoints import BY_NAME, Endpoint, find_ids, route
 from .errors import ApiError, invalid, not_found
 from .journal import Journal
 from .retries import Record, Retries, body_digest
-from .state import State, canonical
+from .state import State, canonical, seal
 from .tokens import Tokens, role_of
 
-CHECKPOINT_EVERY = 200     # journal lines between checkpoints
+CHECKPOINT_EVERY = 1000    # journal lines between checkpoints (a full replay of the largest
+                           # quarter, ~9,000 lines, takes about 2.5 s)
 BEARER = "Bearer "
 
 
@@ -159,10 +160,11 @@ class Service:
         return response, seq
 
     def _checkpoint(self, seq: int) -> None:
-        payload = canonical({"fleet": self.state.fleet.to_state(),
-                             "tokens": self.state.tokens.to_state()})
+        # `to_state` returns fresh objects (the Fleet contract), so they are written out in
+        # the background while later requests change the fleet.
+        state = {"fleet": self.state.fleet.to_state(), "tokens": self.state.tokens.to_state()}
         threading.Thread(target=self.journal.checkpoint,
-                         args=(self.journal.generation, seq, payload), daemon=True).start()
+                         args=(self.journal.generation, seq, state), daemon=True).start()
 
     # ---- /health and /_test/ ------------------------------------------------------------
 
@@ -192,10 +194,10 @@ class Service:
 
     def _export(self, _request: Request) -> Response:
         with self.lock:
-            document = self.state.to_document()
+            document = self.state.sections()
             seq = self.journal.flushed
         self.journal.sync(seq)
-        return Response(200, document)
+        return Response(200, seal(document))
 
     def _import(self, request: Request) -> Response:
         document = validation.parse_json(request.body)

@@ -149,10 +149,11 @@ class Journal:
             os.fsync(self._file.fileno())
             self.flushed = self.synced = 0
 
-    def checkpoint(self, generation: int, seq: int, payload: bytes) -> None:
-        """Write `payload` (the JSON of the state as of line `seq` of `generation`) as the
-        checkpoint, once line `seq` itself is on disk. Safe to call from a background thread;
-        a checkpoint of a generation that a reset has since replaced is dropped."""
+    def checkpoint(self, generation: int, seq: int, state: dict) -> None:
+        """Write `state` (as of line `seq` of `generation`) as the checkpoint, once line `seq`
+        itself is on disk. Meant for a background thread: `state` must be objects nothing else
+        changes. A checkpoint of a generation that a reset has since replaced is dropped."""
+        payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         with self._checkpoint_lock:
             if generation != self.generation:
                 return

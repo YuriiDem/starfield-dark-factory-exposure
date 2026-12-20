@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,6 +17,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "exposure"
     sys_version = ""
     service: Service      # set by `serve`
+
+    def setup(self) -> None:
+        super().setup()
+        # Without this, Nagle's algorithm and the client's delayed ACK hold small answers
+        # back by about 40 ms.
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def _body(self) -> bytes | None:
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
@@ -66,8 +73,8 @@ class Handler(BaseHTTPRequestHandler):
         if response.body is not None:
             self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._headers_buffer.append(b"\r\n" + data)    # headers and body in one write
+        self.flush_headers()
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve
 

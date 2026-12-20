@@ -31,6 +31,11 @@ def digest_of(document: dict) -> str:
                           ).hexdigest()
 
 
+def seal(sections: dict) -> dict:
+    """The transfer document of `sections`: the sections and their digest."""
+    return {**sections, "digest": digest_of(sections)}
+
+
 class State:  # pylint: disable=too-few-public-methods
     """The fleet, the tokens and the completed responses of §12."""
 
@@ -44,12 +49,15 @@ class State:  # pylint: disable=too-few-public-methods
         """The state right after a validated reset."""
         return cls(Fleet.from_reset(body), Tokens.from_reset(body), Retries())
 
+    def sections(self) -> dict:
+        """The transfer document of this state without its digest: fresh objects that later
+        changes to the state leave alone."""
+        return {"format": FORMAT, "version": VERSION, "fleet": self.fleet.to_state(),
+                "tokens": self.tokens.to_state(), "retries": self.retries.to_state()}
+
     def to_document(self) -> dict:
         """The transfer document of this state."""
-        document = {"format": FORMAT, "version": VERSION, "fleet": self.fleet.to_state(),
-                    "tokens": self.tokens.to_state(), "retries": self.retries.to_state()}
-        document["digest"] = digest_of(document)
-        return document
+        return seal(self.sections())
 
     @classmethod
     def from_document(cls, document) -> "State":

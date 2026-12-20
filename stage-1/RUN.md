@@ -69,11 +69,31 @@ Every response from step 6 on is recorded under (caller, key). Callers are `feed
 
 `/data` holds `base.json` (the state document of the last reset or import), `journal.log`
 (one JSON line per completed POST since then: the request and its response) and
-`checkpoint.json` (the fleet and tokens as of a journal line, written every 200 lines in the
-background). No response is sent before its journal line has been `fsync`ed. Concurrent
+`checkpoint.json` (the fleet and tokens as of a journal line, written every 1,000 lines in
+the background). No response is sent before its journal line has been `fsync`ed. Concurrent
 requests share one `fsync` (group commit). On start the service loads the base and the
 checkpoint, replays the journal lines after the checkpoint through the same domain calls,
 and drops a torn last line. That line was never answered.
+
+## Measured limits (spec §2)
+
+Measured with `tests/service/measure_load.py` against the image, run with `--cpus=2
+--memory=3g` on a Windows 11 / Docker Desktop laptop. The client is Python on the host.
+
+| What | Measured | Limit |
+|---|---|---|
+| Largest quarter (`world_1.largest()`: 300 deployments, 20 teams, 100 packages, 600 advisories, 180 days; 9,993 requests, one at a time) | slowest response 0.145 s, whole quarter 55 s | 1 s per request |
+| 1,000 requests in batches of 50 released together (exposure pages of 500, summary, deployment, scans, releases) on that state | p50 0.114 s, p99 0.251 s, max 0.269 s | 1 s per request |
+| `docker kill -s KILL`, then `docker start`, with 8,572 journal lines | healthy after 1.4 s, export unchanged | 60 s, every sent response stays true |
+| Full journal replay of that quarter without a checkpoint (in-process) | 2.4 s | 60 s |
+| `fsync` of one journal line in the container | 2.3 ms | — |
+
+Reproduce:
+
+```sh
+docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-1
+python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test exposure-load
+```
 
 ## Export and import
 
