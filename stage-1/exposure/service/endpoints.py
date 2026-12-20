@@ -1,0 +1,183 @@
+"""The endpoints of the API: who may call each (§5, decision D1), how its path ids are found,
+how its body is validated, and what it does to the state.
+
+`run` functions take the state, the caller, the path ids and the validated body (POST) or the
+query (GET), and return `(status, response body)`. They raise `ApiError` or `DomainError`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+from . import validation as v
+from .errors import ApiError, not_found
+from .state import State
+from .tokens import OPS, team_caller, team_of_caller
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """One method and path of the API."""
+    name: str
+    method: str
+    pattern: tuple[str, ...]          # path segments; "{name}" is a path id
+    callers: frozenset[str]           # roles allowed: feed, scanner, ops, team
+    run: Callable
+    validate: Callable | None = None  # the body validator of a POST
+    retried: bool = False             # needs an Idempotency-Key (§12)
+
+
+# ---- path ids -------------------------------------------------------------------------
+
+def find_ids(state: State, caller: str, ids: dict) -> None:
+    """404 for a path id that is unknown, or that is another team's deployment to a team."""
+    fleet = state.fleet
+    if "deployment_id" in ids:
+        deployment_id = ids["deployment_id"]
+        team = team_of_caller(caller)
+        if not v.IDENT.fullmatch(deployment_id) or not fleet.has_deployment(deployment_id) or \
+                (team is not None and fleet.team_of(deployment_id) != team):
+            raise not_found(f"no deployment {deployment_id!r}")
+    if "advisory_id" in ids:
+        advisory_id = ids["advisory_id"]
+        if not v.IDENT.fullmatch(advisory_id) or not fleet.has_advisory(advisory_id):
+            raise not_found(f"no advisory {advisory_id!r}")
+
+
+# ---- feed -----------------------------------------------------------------------------
+
+def post_release(state: State, _caller, _ids, body) -> tuple[int, dict]:
+    """POST /releases (§6)."""
+    return 201, {"release": state.fleet.release(body["package"], body["version"], body["day"])}
+
+
+def post_advisory(state: State, _caller, _ids, body) -> tuple[int, dict]:
+    """POST /advisories (§7)."""
+    advisory = state.fleet.advise(body["advisory_id"], body["package"], body["ranges"],
+                                  body["severity"], body["likelihood"], body["day"])
+    return 201, {"advisory": advisory}
+
+
+def post_exploited(state: State, _caller, ids, body) -> tuple[int, dict]:
+    """POST /advisories/{advisory_id}/exploited (§7)."""
+    return 200, {"advisory": state.fleet.flag_exploited(ids["advisory_id"], body["day"])}
+
+
+# ---- scanner and ops ------------------------------------------------------------------
+
+def post_scan(state: State, _caller, ids, body) -> tuple[int, dict]:
+    """POST /deployments/{deployment_id}/scans (§8)."""
+    packages = [(row["package"], row["version"]) for row in body["packages"]]
+    return 200, {"deployment": state.fleet.scan(ids["deployment_id"], body["day"], packages)}
+
+
+def post_change(state: State, _caller, ids, body) -> tuple[int, dict]:
+    """POST /deployments/{deployment_id}/changes (§8)."""
+    deployment = state.fleet.change(ids["deployment_id"], body["day"],
+                                    criticality=body.get("criticality"),
+                                    windows=body.get("windows"))
+    return 200, {"deployment": deployment}
+
+
+def post_token(state: State, _caller, _ids, body) -> tuple[int, dict]:
+    """POST /tokens (§5, decision D6): the day first, then the team, then the token."""
+    fleet = state.fleet
+    fleet.check_day(body["day"])
+    if "team_id" in body:
+        if not fleet.has_team(body["team_id"]):
+            raise not_found(f"no team {body['team_id']!r}")
+        holder, named = team_caller(body["team_id"]), {"team_id": body["team_id"]}
+    else:
+        holder, named = body["role"], {"role": body["role"]}
+    state.tokens.give(holder, body["token"])
+    fleet.accept_day(body["day"])
+    return 200, {"token": {**named, "day": body["day"]}}
+
+
+def post_plan(state: State, _caller, _ids, body) -> tuple[int, dict]:
+    """POST /plans (§10)."""
+    return 201, {"plan": state.fleet.plan(body["day"], body["slots"])}
+
+
+# ---- reads ----------------------------------------------------------------------------
+
+def get_deployment(state: State, _caller, ids, _query) -> tuple[int, dict]:
+    """GET /deployments/{deployment_id} (§8)."""
+    return 200, {"deployment": state.fleet.get_deployment(ids["deployment_id"])}
+
+
+def get_advisory(state: State, _caller, ids, _query) -> tuple[int, dict]:
+    """GET /advisories/{advisory_id} (§7)."""
+    return 200, {"advisory": state.fleet.get_advisory(ids["advisory_id"])}
+
+
+def get_summary(state: State, _caller, _ids, _query) -> tuple[int, dict]:
+    """GET /summary (§11)."""
+    return 200, state.fleet.summary()
+
+
+def get_exposures(state: State, caller, _ids, query) -> tuple[int, dict]:
+    """GET /exposures (§9, decision D12): `deployment_id` is checked before `limit` and
+    `after`."""
+    deployment_id = v.single(query, "deployment_id")
+    if deployment_id is not None:
+        find_ids(state, caller, {"deployment_id": deployment_id})
+    limit = v.limit(v.single(query, "limit"))
+    after = v.after(v.single(query, "after"))
+    listed = state.fleet.list_exposures(team_id=team_of_caller(caller),
+                                        deployment_id=deployment_id, limit=limit, after=after)
+    return 200, listed
+
+
+FEED_ONLY = frozenset({"feed"})
+OPS_ONLY = frozenset({OPS})
+OPS_AND_TEAM = frozenset({OPS, "team"})
+
+ENDPOINTS = (
+    Endpoint("release", "POST", ("releases",), FEED_ONLY, post_release, v.release_body, True),
+    Endpoint("advisory", "POST", ("advisories",), FEED_ONLY, post_advisory, v.advisory_body,
+             True),
+    Endpoint("exploited", "POST", ("advisories", "{advisory_id}", "exploited"), FEED_ONLY,
+             post_exploited, v.exploited_body, True),
+    Endpoint("scan", "POST", ("deployments", "{deployment_id}", "scans"),
+             frozenset({"scanner"}), post_scan, v.scan_body, True),
+    Endpoint("change", "POST", ("deployments", "{deployment_id}", "changes"), OPS_ONLY,
+             post_change, v.change_body, True),
+    Endpoint("token", "POST", ("tokens",), OPS_ONLY, post_token, v.token_body, True),
+    Endpoint("plan", "POST", ("plans",), OPS_ONLY, post_plan, v.plan_body, True),
+    Endpoint("get_deployment", "GET", ("deployments", "{deployment_id}"), OPS_AND_TEAM,
+             get_deployment),
+    Endpoint("get_advisory", "GET", ("advisories", "{advisory_id}"), OPS_ONLY, get_advisory),
+    Endpoint("summary", "GET", ("summary",), OPS_ONLY, get_summary),
+    Endpoint("exposures", "GET", ("exposures",), OPS_AND_TEAM, get_exposures),
+)
+BY_NAME = {endpoint.name: endpoint for endpoint in ENDPOINTS}
+
+
+def match(pattern: tuple[str, ...], segments: list[str]) -> dict | None:
+    """The path ids of `segments` if they fit `pattern`, else None."""
+    if len(pattern) != len(segments):
+        return None
+    ids = {}
+    for part, segment in zip(pattern, segments):
+        if part.startswith("{"):
+            ids[part[1:-1]] = segment
+        elif part != segment:
+            return None
+    return ids
+
+
+def route(method: str, segments: list[str]) -> tuple[Endpoint, dict]:
+    """The endpoint and path ids of a request: 404 for an unknown path, 405 for a known path
+    with another method (decision D2)."""
+    allowed = False
+    for endpoint in ENDPOINTS:
+        ids = match(endpoint.pattern, segments)
+        if ids is None:
+            continue
+        if endpoint.method == method:
+            return endpoint, ids
+        allowed = True
+    if allowed:
+        raise ApiError(405, "method_not_allowed", f"{method} is not allowed here")
+    raise not_found("no such endpoint")
