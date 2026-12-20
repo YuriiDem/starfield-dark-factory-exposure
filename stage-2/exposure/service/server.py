@@ -67,11 +67,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send(self.service.handle(request))
 
     def _send(self, response: Response) -> None:
-        data = b"" if response.body is None else json.dumps(
-            response.body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if response.raw is not None:
+            data = response.raw
+        elif response.body is not None:
+            data = json.dumps(response.body, separators=(",", ":"),
+                              ensure_ascii=False).encode("utf-8")
+        else:
+            data = b""
         self.send_response(response.status)
-        if response.body is not None:
-            self.send_header("Content-Type", "application/json")
+        if data:
+            self.send_header("Content-Type", response.content_type)
+        for name, value in response.headers.items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self._headers_buffer.append(b"\r\n" + data)    # headers and body in one write
         self.flush_headers()

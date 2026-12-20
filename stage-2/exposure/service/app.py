@@ -22,7 +22,7 @@ from urllib.parse import unquote
 
 from ..domain.errors import DomainError
 from ..domain.fleet import Fleet
-from . import validation
+from . import dashboard, validation
 from .endpoints import BY_NAME, Endpoint, find_ids, route
 from .errors import ApiError, invalid, not_found
 from .journal import Journal
@@ -47,9 +47,13 @@ class Request:
 
 @dataclass
 class Response:
-    """An HTTP response: a status and a JSON body, or no body."""
+    """An HTTP response: a status and a JSON body, no body, or `raw` bytes of
+    `content_type` (the dashboard's files)."""
     status: int
     body: dict | None = None
+    raw: bytes | None = None
+    content_type: str = "application/json"
+    headers: dict = field(default_factory=dict)
 
 
 def empty_state() -> State:
@@ -80,6 +84,7 @@ class Service:
 
     def __init__(self, folder: str):
         self.lock = threading.Lock()
+        self.assets = dashboard.load_assets()
         self.journal = Journal(folder)
         self.state = self._load()
 
@@ -110,6 +115,8 @@ class Service:
         """Answer one request."""
         try:
             segments = segments_of(request.path)
+            if segments[0] == "dashboard":
+                return self._dashboard(request, segments[1:])
             if segments[0] in ("health", "_test"):
                 return self._outside_api(request, segments)
             endpoint, ids = route(request.method, segments)
@@ -181,6 +188,15 @@ class Service:
         if request.method != method:
             raise ApiError(405, "method_not_allowed", f"{request.method} is not allowed here")
         return serve(request)
+
+    def _dashboard(self, request: Request, rest: list[str]) -> Response:
+        found = self.assets.get(tuple(rest))
+        if found is None:
+            raise not_found("no such page")
+        if request.method != "GET":
+            raise ApiError(405, "method_not_allowed", f"{request.method} is not allowed here")
+        data, kind = found
+        return Response(200, raw=data, content_type=kind, headers=dashboard.HEADERS)
 
     def _health(self, _request: Request) -> Response:
         return Response(200, {"status": "ok"})
