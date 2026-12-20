@@ -17,7 +17,7 @@ class RulesTest(unittest.TestCase):
         released(f, "libz", "1.0.0", "2.0.0")
         advise(f, "A1", None, "2.0.0")
         for d in ("d1", "d2", "d3"):
-            f.scan(d, 1, [("libz", "1.0.0")])
+            f.scan(d, 1, [("plain", "libz", "1.0.0")])
         self.assertEqual(upgrades(f.plan(1, 10)), [("d3", "libz", "2.0.0")])
         self.assertEqual(upgrades(f.plan(3, 10)), [("d2", "libz", "2.0.0"),
                                                    ("d3", "libz", "2.0.0")])
@@ -31,7 +31,7 @@ class RulesTest(unittest.TestCase):
         advise(f, "A2", None, "2.0.0")
         advise(f, "B1", None, "2.0.0", package="abc")
         for d in ("d1", "d2", "d3"):
-            f.scan(d, 0, [("libz", "1.0.0"), ("abc", "1.0.0")])
+            f.scan(d, 0, [("plain", "libz", "1.0.0"), ("plain", "abc", "1.0.0")])
         plan = f.plan(0, 4)
         got = upgrades(plan)
         self.assertEqual(len(got), 4)
@@ -45,14 +45,14 @@ class RulesTest(unittest.TestCase):
         released(f, "libz", "1.0.0", "1.1.0")
         advise(f, "A1", "1.0.0", "1.1.0", severity=5)
         for i in range(30):
-            f.scan(f"d{i:02}", 0, [("libz", "1.0.0")])
+            f.scan(f"d{i:02}", 0, [("plain", "libz", "1.0.0")])
         self.assertEqual(len(f.plan(0, 12)["upgrades"]), 12)
 
     def test_only_released_newer_versions_that_close(self):
         f = fleet()
         released(f, "libz", "0.9.0", "1.0.0", "1.5.0")
         advise(f, "A1", "1.0.0", None)                # nothing released closes it
-        f.scan("d3", 0, [("libz", "1.0.0")])
+        f.scan("d3", 0, [("plain", "libz", "1.0.0")])
         self.assertEqual(f.plan(0, 5)["upgrades"], [])
 
     def test_one_plan_per_day_and_stale(self):
@@ -69,7 +69,7 @@ class RulesTest(unittest.TestCase):
         f = fleet()
         released(f, "libz", "1.0.0", "2.0.0")
         advise(f, "A1", None, "2.0.0")
-        f.scan("d3", 0, [("libz", "1.0.0")])
+        f.scan("d3", 0, [("plain", "libz", "1.0.0")])
         f.plan(0, 1)
         self.assertEqual(f.get_deployment("d3")["packages"][0]["version"], "1.0.0")
         self.assertEqual(len(f.list_exposures()["exposures"]), 1)
@@ -82,14 +82,14 @@ class ChoiceTest(unittest.TestCase):
         advise(f, "A1", "1.0.0", "1.1.0")
         advise(f, "A2", "1.1.0", "1.2.0", severity=90)
         advise(f, "A3", "1.3.0", None, severity=90)     # the newest is exposed too
-        f.scan("d3", 0, [("libz", "1.0.0")])
+        f.scan("d3", 0, [("plain", "libz", "1.0.0")])
         self.assertEqual(upgrades(f.plan(0, 1)), [("d3", "libz", "1.2.0")])
 
     def test_prefers_the_newest_safe_version(self):
         f = fleet()
         released(f, "libz", "1.0.0", "1.1.0", "1.2.0", "1.3.0")
         advise(f, "A1", "1.0.0", "1.1.0")
-        f.scan("d3", 0, [("libz", "1.0.0")])
+        f.scan("d3", 0, [("plain", "libz", "1.0.0")])
         self.assertEqual(upgrades(f.plan(0, 1)), [("d3", "libz", "1.3.0")])
 
     def test_ranks_by_weight_and_window_scarcity(self):
@@ -98,8 +98,8 @@ class ChoiceTest(unittest.TestCase):
         f = fleet()
         released(f, "libz", "1.0.0", "2.0.0")
         advise(f, "A1", None, "2.0.0", severity=50)
-        f.scan("d1", 0, [("libz", "1.0.0")])
-        f.scan("d3", 0, [("libz", "1.0.0")])
+        f.scan("d1", 0, [("plain", "libz", "1.0.0")])
+        f.scan("d3", 0, [("plain", "libz", "1.0.0")])
         self.assertEqual(upgrades(f.plan(0, 1)), [("d1", "libz", "2.0.0")])
 
     def test_exploited_first(self):
@@ -108,8 +108,8 @@ class ChoiceTest(unittest.TestCase):
         released(f, "abc", "1.0.0", "2.0.0")
         advise(f, "A1", None, "2.0.0", severity=60)
         advise(f, "B1", None, "2.0.0", package="abc", severity=30)
-        f.scan("d1", 0, [("libz", "1.0.0")])
-        f.scan("d2", 0, [("abc", "1.0.0")])
+        f.scan("d1", 0, [("plain", "libz", "1.0.0")])
+        f.scan("d2", 0, [("plain", "abc", "1.0.0")])
         f.flag_exploited("B1", 0)
         self.assertEqual(upgrades(f.plan(0, 1)), [("d2", "abc", "2.0.0")])
 
@@ -120,8 +120,8 @@ class ChoiceTest(unittest.TestCase):
         for advisory_id in ("A1", "A2", "A3"):
             advise(f, advisory_id, None, "2.0.0", severity=40)
         advise(f, "B1", None, "2.0.0", package="abc", severity=60)
-        f.scan("d1", 0, [("libz", "1.0.0")])
-        f.scan("d2", 0, [("abc", "1.0.0")])
+        f.scan("d1", 0, [("plain", "libz", "1.0.0")])
+        f.scan("d2", 0, [("plain", "abc", "1.0.0")])
         self.assertEqual(upgrades(f.plan(0, 1)), [("d1", "libz", "2.0.0")])
 
 

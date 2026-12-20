@@ -20,3 +20,7 @@ class RangeMin:
         level = self._levels[k]
         value, negative = min(level[low], level[high - (1 << k)])
         return value, -negative
+
+    def value(self, position: int) -> int:
+        """The value at `position`."""
+        return self._levels[0][position][0]

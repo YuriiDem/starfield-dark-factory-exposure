@@ -13,11 +13,17 @@ class Exposure:  # pylint: disable=too-many-instance-attributes
     """One deployment exposed to one advisory, from `opened_day` until `closed_day`."""
     deployment_id: str
     advisory_id: str
+    ecosystem: str
     package: str
     version: str
     opened_day: int
     fix_by: int
     closed_day: int | None = None
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """The exposure's package, (ecosystem, package)."""
+        return self.ecosystem, self.package
 
     def state(self) -> dict:
         """The exposure as stored in the state document."""
@@ -64,10 +70,10 @@ class ExposureBook:
         """An open exposure."""
         return self.open[deployment_id][advisory_id]
 
-    def reconcile(self, deployment_id: str, holding: dict[str, tuple[str, str]], day: int,
-                  due: Callable[[str, int], int]) -> None:
+    def reconcile(self, deployment_id: str, holding: dict[str, tuple[tuple[str, str], str]],
+                  day: int, due: Callable[[str, int], int]) -> None:
         """Make the deployment's open exposures exactly `holding` (advisory id -> (package,
-        version)) as of `day`: close what no longer holds, open what newly holds with fix-by
+        version as scanned)) as of `day`: close what no longer holds, open what newly holds with fix-by
         `due(advisory_id, day)`, and keep what still holds, with the version now running."""
         held = self.open.get(deployment_id, {})
         for advisory_id in [a for a in held if a not in holding]:
@@ -76,7 +82,7 @@ class ExposureBook:
             if advisory_id in held:
                 held[advisory_id].version = version
             else:
-                self.open_one(Exposure(deployment_id, advisory_id, package, version, day,
+                self.open_one(Exposure(deployment_id, advisory_id, *package, version, day,
                                        due(advisory_id, day)))
                 held = self.open[deployment_id]
 

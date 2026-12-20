@@ -17,17 +17,17 @@ class DaysTest(FleetTest):
         f = fleet()
         released(f, "libz", "1.0.0", day=4)
         self.assertEqual(f.highest_day, 4)
-        self.assertRefused(409, "already_released", f.release, "libz", "1.0.0", 9)
+        self.assertRefused(409, "already_released", f.release, "plain", "libz", "1.0.0", 9)
         self.assertEqual(f.highest_day, 4)
-        f.release("libz", "1.1.0", 4)           # the same day is fine
-        self.assertRefused(409, "stale_time", f.release, "libz", "2.0.0", 3)
-        self.assertFalse(f.catalog.is_released("libz", "2.0.0"))
+        f.release("plain", "libz", "1.1.0", 4)           # the same day is fine
+        self.assertRefused(409, "stale_time", f.release, "plain", "libz", "2.0.0", 3)
+        self.assertFalse(f.catalog.is_released(("plain", "libz"), "2.0.0"))
 
     def test_stale_comes_before_state(self):
         f = fleet()
         released(f, "libz", "1.0.0", day=5)
-        self.assertRefused(409, "stale_time", f.release, "libz", "1.0.0", 1)
-        self.assertRefused(409, "stale_time", f.scan, "d1", 1, [("libz", "9.9.9")])
+        self.assertRefused(409, "stale_time", f.release, "plain", "libz", "1.0.0", 1)
+        self.assertRefused(409, "stale_time", f.scan, "d1", 1, [("plain", "libz", "9.9.9")])
 
     def test_accept_day_never_lowers(self):
         f = fleet()
@@ -40,7 +40,7 @@ class AdvisoryTest(FleetTest):
     def test_record_and_flag(self):
         f = fleet()
         got = advise(f, "A1", "1.0.0", "1.2.0", severity=75, likelihood=120, day=3)
-        self.assertEqual(got, {"advisory_id": "A1", "package": "libz",
+        self.assertEqual(got, {"advisory_id": "A1", "ecosystem": "plain", "package": "libz",
                                "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
                                "severity": 75, "likelihood": 120, "published_day": 3,
                                "exploited_day": None})
@@ -53,8 +53,8 @@ class AdvisoryTest(FleetTest):
     def test_publication_opens_exposures_for_what_runs(self):
         f = fleet()
         released(f, "libz", "1.0.0", "1.1.0")
-        f.scan("d1", 2, [("libz", "1.0.0")])
-        f.scan("d2", 2, [("libz", "1.1.0")])
+        f.scan("d1", 2, [("plain", "libz", "1.0.0")])
+        f.scan("d2", 2, [("plain", "libz", "1.1.0")])
         advise(f, "A1", "1.0.0", "1.1.0", severity=95, day=5)
         rows = f.list_exposures()["exposures"]
         self.assertEqual([(r["deployment_id"], r["opened_day"], r["fix_by"]) for r in rows],
@@ -67,20 +67,20 @@ class ScanTest(FleetTest):
         released(f, "libz", "1.0.0")
         released(f, "abc", "2.0.0")
         self.assertIsNone(f.get_deployment("d1")["last_scan_day"])
-        got = f.scan("d1", 1, [("libz", "1.0.0"), ("abc", "2.0.0")])
-        self.assertEqual(got["packages"], [{"package": "abc", "version": "2.0.0"},
-                                           {"package": "libz", "version": "1.0.0"}])
+        got = f.scan("d1", 1, [("plain", "libz", "1.0.0"), ("plain", "abc", "2.0.0")])
+        self.assertEqual(got["packages"], [{"ecosystem": "plain", "package": "abc", "version": "2.0.0"},
+                                           {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
         self.assertEqual(got["last_scan_day"], 1)
         self.assertEqual(f.scan("d1", 2, [])["packages"], [])
 
     def test_refusals_change_nothing(self):
         f = fleet()
         released(f, "libz", "1.0.0")
-        f.scan("d1", 1, [("libz", "1.0.0")])
+        f.scan("d1", 1, [("plain", "libz", "1.0.0")])
         self.assertRefused(409, "unknown_release", f.scan, "d1", 2,
-                           [("libz", "1.0.0"), ("abc", "1.0.0")])
+                           [("plain", "libz", "1.0.0"), ("plain", "abc", "1.0.0")])
         self.assertRefused(422, "validation_failed", f.scan, "d1", 2,
-                           [("libz", "1.0.0"), ("libz", "1.0.0")])
+                           [("plain", "libz", "1.0.0"), ("plain", "libz", "1.0.0")])
         self.assertRefused(404, "not_found", f.scan, "zz", 2, [])
         self.assertEqual(f.get_deployment("d1")["last_scan_day"], 1)
         self.assertEqual(f.highest_day, 1)
@@ -89,15 +89,15 @@ class ScanTest(FleetTest):
         f = fleet()
         released(f, "libz", "1.0.0", "1.0.5", "1.1.0", "1.2.0")
         advise(f, "A1", "1.0.0", "1.2.0", severity=40)      # +90
-        f.scan("d1", 3, [("libz", "1.0.0")])
+        f.scan("d1", 3, [("plain", "libz", "1.0.0")])
         row = f.list_exposures()["exposures"][0]
         self.assertEqual((row["opened_day"], row["fix_by"], row["version"]), (3, 93, "1.0.0"))
-        f.scan("d1", 6, [("libz", "1.1.0")])               # still exposed: same exposure
+        f.scan("d1", 6, [("plain", "libz", "1.1.0")])               # still exposed: same exposure
         row = f.list_exposures()["exposures"][0]
         self.assertEqual((row["opened_day"], row["fix_by"], row["version"]), (3, 93, "1.1.0"))
-        f.scan("d1", 8, [("libz", "1.2.0")])               # closed
+        f.scan("d1", 8, [("plain", "libz", "1.2.0")])               # closed
         self.assertEqual(f.list_exposures()["exposures"], [])
-        f.scan("d1", 9, [("libz", "1.0.5")])               # opens again: a new exposure
+        f.scan("d1", 9, [("plain", "libz", "1.0.5")])               # opens again: a new exposure
         row = f.list_exposures()["exposures"][0]
         self.assertEqual((row["opened_day"], row["fix_by"]), (9, 99))
 
@@ -105,8 +105,8 @@ class ScanTest(FleetTest):
         f = fleet()
         released(f, "libz", "1.0.0")
         advise(f, "A1", None, "2.0.0")
-        f.scan("d1", 0, [("libz", "1.0.0")])
-        f.release("libz", "2.0.0", 1)
+        f.scan("d1", 0, [("plain", "libz", "1.0.0")])
+        f.release("plain", "libz", "2.0.0", 1)
         self.assertEqual(len(f.list_exposures()["exposures"]), 1)
 
     def test_fix_by_bands(self):
@@ -115,7 +115,7 @@ class ScanTest(FleetTest):
         for advisory_id, severity in (("A90", 90), ("A89", 89), ("A70", 70), ("A69", 69),
                                       ("A40", 40), ("A39", 39), ("A00", 0)):
             advise(f, advisory_id, None, None, severity=severity)
-        f.scan("d1", 10, [("libz", "1.0.0")])
+        f.scan("d1", 10, [("plain", "libz", "1.0.0")])
         got = {r["advisory_id"]: r["fix_by"] for r in f.list_exposures()["exposures"]}
         self.assertEqual(got, {"A90": 17, "A89": 40, "A70": 40, "A69": 100, "A40": 100,
                                "A39": 190, "A00": 190})
@@ -126,7 +126,7 @@ class ChangeTest(FleetTest):
         f = fleet()
         released(f, "libz", "1.0.0")
         advise(f, "A1", None, None, severity=90)
-        f.scan("d1", 0, [("libz", "1.0.0")])
+        f.scan("d1", 0, [("plain", "libz", "1.0.0")])
         got = f.change("d1", 20, criticality=5, windows=[4, 1])
         self.assertEqual((got["criticality"], got["windows"]), (5, [4, 1]))
         self.assertEqual(f.change("d1", 21, windows=[2])["criticality"], 5)
@@ -144,7 +144,7 @@ class ListTest(FleetTest):
         for advisory_id in ("A2", "A1", "A10"):
             advise(self.f, advisory_id, None, None)
         for i in range(1, 6):
-            self.f.scan(f"d{i}", 0, [("libz", "1.0.0")])
+            self.f.scan(f"d{i}", 0, [("plain", "libz", "1.0.0")])
 
     def test_order_and_pages(self):
         everything = self.f.list_exposures(limit=500)
@@ -185,13 +185,13 @@ class ListAgainstBruteForceTest(FleetTest):
         f = fleet(deployments=[(f"d{i}", f"t{i % 3}", 1, [0]) for i in range(9)])
         versions = [f"1.{m}.0" for m in range(6)]
         for v in versions:
-            f.release("p", v, 0)
+            f.release("plain", "p", v, 0)
         for n in range(12):
             low = rng.randrange(5)
-            f.advise(f"A{n}", "p", [{"introduced": versions[low], "fixed": versions[low + 1]}],
+            f.advise(f"A{n}", "plain", "p", [{"introduced": versions[low], "fixed": versions[low + 1]}],
                      50, 10, 0)
         for step in range(150):
-            f.scan(f"d{rng.randrange(9)}", 0, [("p", rng.choice(versions))])
+            f.scan(f"d{rng.randrange(9)}", 0, [("plain", "p", rng.choice(versions))])
             everything = sorted((e.deployment_id, e.advisory_id)
                                 for e in f.exposures.all_open())
             team, one = f"t{rng.randrange(3)}", f"d{rng.randrange(9)}"
@@ -214,7 +214,7 @@ class SummaryTest(FleetTest):
         released(f, "libz", "1.0.0")
         advise(f, "A1", None, None, severity=95)      # fix_by 7
         advise(f, "A2", None, None, severity=10)      # fix_by 180
-        f.scan("d1", 0, [("libz", "1.0.0")])
+        f.scan("d1", 0, [("plain", "libz", "1.0.0")])
         self.assertEqual(f.summary(), {"day": 0, "open_exposures": 2, "overdue": 0,
                                        "exploited_open": 0, "risk": 3 * 95 + 3 * 10})
         f.flag_exploited("A1", 8)

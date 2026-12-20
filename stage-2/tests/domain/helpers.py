@@ -17,14 +17,15 @@ def fleet(**kwargs) -> Fleet:
     return Fleet.from_reset(reset_body(**kwargs))
 
 
-def released(f: Fleet, package: str, *versions: str, day: int = 0) -> None:
-    """Release `versions` of `package` on `day`."""
+def released(f: Fleet, package: str, *versions: str, day: int = 0,
+             ecosystem: str = "plain") -> None:
+    """Release `versions` of `package` in `ecosystem` on `day`."""
     for version in versions:
-        f.release(package, version, day)
+        f.release(ecosystem, package, version, day)
 
 
 def advise(f: Fleet, advisory_id: str, introduced, fixed, *, package="libz", severity=50,  # pylint: disable=too-many-arguments
-           likelihood=100, day=0) -> dict:
+           likelihood=100, day=0, ecosystem="plain") -> dict:
     """Publish an advisory with one range."""
-    return f.advise(advisory_id, package, [{"introduced": introduced, "fixed": fixed}],
-                    severity, likelihood, day)
+    return f.advise(advisory_id, ecosystem, package,
+                    [{"introduced": introduced, "fixed": fixed}], severity, likelihood, day)
