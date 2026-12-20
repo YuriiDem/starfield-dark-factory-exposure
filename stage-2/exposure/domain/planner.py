@@ -8,10 +8,9 @@ still close an open exposure. A slot is one (package, version) for `wren`, `hero
 `crane`, shared by every deployment moving there; each `plain` upgrade is a slot of its own.
 
 Choice (`scoring` values each target of each (deployment, package)):
-1. Each slot candidate (a non-plain package and version, or one plain upgrade) is worth the
-   sum of the positive scores of the (deployment, package) pairs it would serve. Slots are
-   opened greedily, most valuable first, each serving every pair it helps that is not served
-   yet; values only fall as pairs are served, so a lazy heap finds the next best slot.
+1. Each (deployment, package) pair proposes its best target. Each slot candidate (a non-plain
+   package and version, or one plain upgrade) is worth the sum of the positive scores of the
+   pairs proposing it; slots are opened most valuable first, serving those pairs.
 2. While slots remain, every pair with a closing target not yet served gets its best target,
    so rule 4 holds by construction (a target in a slot already open costs nothing).
 3. Once the slots are used, every pair not served joins an open slot of its package whose
@@ -22,7 +21,6 @@ replays plans from its journal).
 """
 from __future__ import annotations
 
-import heapq
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -30,8 +28,6 @@ from .catalog import Catalog, Package
 from .deployments import Deployment
 from .exposures import Exposure, ExposureBook
 from .scoring import PairScore, Scorer
-
-OPTIONS_PER_PAIR = 4        # targets per (deployment, package) offered to shared slots
 
 SlotKey = tuple             # (0, deployment, ecosystem, package, position) for plain,
                             # (1, ecosystem, package, position) for a shared slot
@@ -73,7 +69,7 @@ def plan_upgrades(catalog: Catalog, deployments: Iterable[Deployment], book: Exp
 def _by_package(held: dict[str, Exposure]) -> dict[Package, dict[str, Exposure]]:
     grouped: dict[Package, dict[str, Exposure]] = {}
     for advisory_id, exposure in held.items():
-        grouped.setdefault(exposure.key, {})[advisory_id] = exposure
+        grouped.setdefault((exposure.ecosystem, exposure.package), {})[advisory_id] = exposure
     return grouped
 
 
@@ -87,36 +83,22 @@ def _choose(pairs: list[PairScore], slots: int) -> dict[int, int]:
     """pair index -> target position, taking at most `slots` slots."""
     members: dict[SlotKey, list[tuple[int, int]]] = {}       # slot -> [(pair, score)]
     for i, pair in enumerate(pairs):
-        offered = pair.options[:1] if pair.package[0] == "plain" else \
-            pair.options[:OPTIONS_PER_PAIR]
-        for score, position in offered:
-            members.setdefault(_slot(pair, position), []).append((i, score))
+        score, position = pair.best
+        members.setdefault(_slot(pair, position), []).append((i, score))
+    worth = {slot: sum(score for _, score in rows if score > 0) for slot, rows in members.items()}
     served: dict[int, int] = {}
     opened: set[SlotKey] = set()
-
-    def worth(slot: SlotKey) -> int:
-        return sum(score for i, score in members[slot] if score > 0 and i not in served)
-
-    heap = [(-worth(slot), slot) for slot in members if worth(slot) > 0]
-    heapq.heapify(heap)
-    while len(opened) < slots and heap:                       # 1. the most valuable slots
-        negative, slot = heapq.heappop(heap)
-        now = worth(slot)
-        if now != -negative:
-            if now > 0:
-                heapq.heappush(heap, (-now, slot))
-            continue
+    for slot in sorted((s for s in members if worth[s] > 0), key=lambda s: (-worth[s], s)):
+        if len(opened) >= slots:                              # 1. the most valuable slots
+            break
         opened.add(slot)
-        for i, score in members[slot]:
-            if score > 0 and i not in served:
-                served[i] = slot[-1]
-    for i in sorted(range(len(pairs)), key=lambda i: (-pairs[i].options[0][0], i)):
+        served.update((i, slot[-1]) for i, score in members[slot] if score > 0)
+    for i in sorted(range(len(pairs)), key=lambda i: (-pairs[i].best[0], i)):
         if len(opened) >= slots:                              # 2. rule 4: fill every slot
             break
         if i not in served:
-            position = pairs[i].options[0][1]
-            served[i] = position
-            opened.add(_slot(pairs[i], position))
+            served[i] = pairs[i].best[1]
+            opened.add(_slot(pairs[i], pairs[i].best[1]))
     _add_free_riders(pairs, served, opened)                   # 3. free upgrades
     return served
 

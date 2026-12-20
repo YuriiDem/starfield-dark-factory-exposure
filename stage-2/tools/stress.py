@@ -3,7 +3,8 @@
     python tools/stress.py                  # spread: 100 packages x 30 releases
     python tools/stress.py --skew 1 2900    # skew: K packages x N releases each
 
-Both shapes have 300 deployments, patched every day, and 600 advisories.
+Both shapes have 300 deployments, patched every day, and 600 advisories; the packages take
+the four ecosystems in turn (every version here is valid in all four), so plans share slots.
 - spread: every deployment runs 30 of the 100 packages; the advisories cover nearly every
   release, so nearly every (deployment, package) is a candidate for the plan.
 - skew: every deployment runs a random release of each of the K packages; each advisory has
@@ -22,6 +23,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from exposure.domain.fleet import Fleet  # noqa: E402  pylint: disable=wrong-import-position
+from exposure.domain.versions import ECOSYSTEMS  # noqa: E402  pylint: disable=wrong-import-position
 
 DEPLOYMENTS, ADVISORIES = 300, 600
 
@@ -37,16 +39,16 @@ def empty_fleet(criticality=lambda i: 1 + i % 5) -> Fleet:
 
 def spread() -> Fleet:
     """100 packages x 30 releases; each deployment runs 30 packages at old releases."""
-    fleet, packages = empty_fleet(), [f"lib{i:03}" for i in range(100)]
+    fleet, packages = empty_fleet(), [(ECOSYSTEMS[i % 4], f"lib{i:03}") for i in range(100)]
     for package in packages:
         for minor in range(30):
-            fleet.release(package, f"1.{minor}.0", 0)
+            fleet.release(*package, f"1.{minor}.0", 0)
     for number in range(ADVISORIES):
         fixed = f"1.{29 - number % 3}.0"          # fixed only by the newest releases
-        fleet.advise(f"ADV-{number:04}", packages[number % 100],
+        fleet.advise(f"ADV-{number:04}", *packages[number % 100],
                      [{"introduced": None, "fixed": fixed}], 1 + number % 100, number % 1000, 0)
     for i in range(DEPLOYMENTS):
-        fleet.scan(f"d{i:03}", 0, [(packages[(i + k) % 100], f"1.{k % 5}.0")
+        fleet.scan(f"d{i:03}", 0, [(*packages[(i + k) % 100], f"1.{k % 5}.0")
                                    for k in range(30)])
     return fleet
 
@@ -54,19 +56,19 @@ def spread() -> Fleet:
 def skew(count: int, releases: int, seed: int = 1) -> Fleet:
     """`count` packages x `releases` releases, random ranges, random running releases."""
     rng, fleet = random.Random(seed), empty_fleet(lambda i: 3)
-    packages = [f"big{i:02}" for i in range(count)]
+    packages = [(ECOSYSTEMS[i % 4], f"big{i:02}") for i in range(count)]
     versions = [f"1.{m}.0" for m in range(releases)]
     for package in packages:
         for version in versions:
-            fleet.release(package, version, 0)
+            fleet.release(*package, version, 0)
     for number in range(ADVISORIES):
         low = rng.randrange(releases - 1)
         high = rng.randrange(low + 1, releases)
-        fleet.advise(f"ADV-{number:04}", packages[number % count],
+        fleet.advise(f"ADV-{number:04}", *packages[number % count],
                      [{"introduced": versions[low], "fixed": versions[high]}],
                      rng.randint(0, 100), rng.randint(0, 1000), 0)
     for i in range(DEPLOYMENTS):
-        fleet.scan(f"d{i:03}", 0, [(p, rng.choice(versions)) for p in packages])
+        fleet.scan(f"d{i:03}", 0, [(*p, rng.choice(versions)) for p in packages])
     return fleet
 
 
@@ -98,11 +100,11 @@ def main() -> None:
     newest = fleet.catalog.index(package).versions[-1]
     numbers = iter(range(10 ** 6))
     timed(f"advisory on {package} (runners: {len(fleet.runners.get(package, ()))})",
-          lambda: fleet.advise(f"X{next(numbers)}", package,
+          lambda: fleet.advise(f"X{next(numbers)}", *package,
                                [{"introduced": None, "fixed": newest}], 50, 10, next(days)),
           repeat=20)
     timed("release, then plan (index rebuilt)", lambda: (
-        fleet.release(package, f"9.{next(numbers)}.0", next(days)), fleet.plan(next(days), 36)),
+        fleet.release(*package, f"9.{next(numbers)}.0", next(days)), fleet.plan(next(days), 36)),
         repeat=3)
     timed("summary", fleet.summary, repeat=5)
     timed("list 500 (first page)", lambda: fleet.list_exposures(limit=500))
@@ -112,10 +114,10 @@ def main() -> None:
           repeat=5)
     timed("list 500, one deployment", lambda: fleet.list_exposures(deployment_id="d150",
                                                                    limit=500), repeat=5)
-    scanned = [(p, fleet.catalog.index(p).versions[0])
+    scanned = [(*p, fleet.catalog.index(p).versions[0])
                for p in sorted(fleet.deployments["d000"].packages)]
     timed("scan of d000 (all its packages)", lambda: fleet.scan("d000", next(days), scanned), repeat=5)
-    newest = [(p, fleet.catalog.index(p).versions[-1]) for p, _ in scanned]
+    newest = [(e, p, fleet.catalog.index((e, p)).versions[-1]) for e, p, _ in scanned]
     flip = itertools.cycle((newest, scanned))     # closes, then reopens, all its exposures
     timed("scan of d000 that changes, then list 500", lambda: (
         fleet.scan("d000", next(days), next(flip)), fleet.list_exposures(limit=500)), repeat=6)

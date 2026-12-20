@@ -108,9 +108,7 @@ class ScorerTest(unittest.TestCase):
                     self.assertIsNone(pair, trial)
                     continue
                 best = max(brute.items(), key=lambda item: (item[1], item[0]))
-                self.assertEqual(pair.options[0], (best[1], best[0]), trial)
-                for score, position in pair.options:
-                    self.assertEqual(brute[position], score)
+                self.assertEqual(pair.best, (best[1], best[0]), trial)
 
 
 def _brute_score(scorer, pair, deployment, held, covered):

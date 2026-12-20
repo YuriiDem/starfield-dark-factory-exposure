@@ -1,79 +1,84 @@
-# Domain tools: plan quality and domain timings
+# Domain tools, stage 2: plan quality and domain timings
 
 These tools measure the domain engine (`exposure/domain`). The service does not need them at
-run time. Run every command from the `stage-1` folder.
+run time. Run every command from the `stage-2` folder.
 
 ## Unit tests
 
     python -m unittest discover -s tests/domain
 
-The tests use only the standard library (Python 3.11 or later). Last run: 40 tests, OK.
-`test_indexes.py` checks the planner's target search against a brute force over every newer
-release, on 60 random fleets.
+The tests use only the standard library (Python 3.11 or later). Last run: 50 tests, OK, on
+Python 3.11 and in `python:3.12-alpine`. Among them:
+
+- `test_versions.py`: syntax, order and same-version spellings in the four ecosystems.
+- `test_indexes.py`:
+  - the planner's scorer against a brute force over every newer target, in all four
+    ecosystems, with yanks;
+  - rules 3 and 4 with shared slots, yanks and freezes, on 80 random fleets.
+- `test_state.py`: the round trip, and refusal of malformed documents. It also reads a
+  stage-1 document, with every package in `plain`.
+- `test_ledger.py`: the summary's running totals against a full recount.
+
+The version order was also cross-checked against the simulator's own `world_2.order` on
+about 3,900 versions: every version the generator makes, and random text. There was no
+difference in validity or order.
 
 ## Plan quality: `quarter_loss.py`
 
-This tool plays seeded quarters of the challenge's simulator (`world_1.py`) against the
-`Fleet` in-process. `in_process.py` stands in for the HTTP layer. Each quarter is played twice:
-once with the service's planner, once with the starting policy of spec §14
-(`starting_policy.py`). The tool prints each quarter's loss (spec §11) and the slowest plan.
-The simulator's own checks run on every day of both plays: rules 3 and 4, the exposures
-listed, and the final `audit`. So a quarter that finishes is also a check that the plans are
-lawful.
+This tool plays seeded quarters of the challenge's simulator against the `Fleet` in-process.
+`in_process.py` stands in for the HTTP layer. Each quarter is played twice: once with the
+service's planner, once with the stage-2 starting policy (`starting_policy.py`, the spec's
+"A starting policy"). The simulator's own checks run on every day of both plays: rules 3 and 4
+with shared slots, yanks, freezes, the exposures listed, and the final `audit`.
 
-    python tools/quarter_loss.py --tests <starfield-buildathon-2026>/challenges/exposure/test --seeds 1-8
-    python tools/quarter_loss.py --tests <...>/challenges/exposure/test --seeds 1-3 --largest
+    python tools/quarter_loss.py --tests <starfield-buildathon-2026>/challenges/exposure/test --seeds 1-6
+    python tools/quarter_loss.py --tests <...>/challenges/exposure/test --seeds 1-2 --largest
+    python tools/quarter_loss.py --tests <...> --stage 1 ...      # stage 1's world
 
-The simulator module imports `httpx`, so run the tool with a Python that has `httpx`
-installed (for example a venv with `pip install httpx`).
+The simulator module imports `httpx`, so run the tool with a Python that has it.
 
-### Measured (2026-12-20, planner with `LOOKAHEAD_DAYS = 6`)
+### Measured (2026-12-20)
 
-Default sizes: 200 deployments, 60 packages, 400 advisories, 90 days.
-
-| seed | ours | starting policy | lower by |
-|---:|---:|---:|---:|
-| 1 | 37,248,591 | 71,929,400 | 48.2% |
-| 2 | 33,022,607 | 71,666,129 | 53.9% |
-| 3 | 33,556,624 | 79,355,806 | 57.7% |
-| 4 | 34,148,635 | 65,829,032 | 48.1% |
-| 5 | 27,364,849 | 69,922,675 | 60.9% |
-| 6 | 24,253,084 | 60,184,221 | 59.7% |
-| 7 | 37,866,433 | 80,301,721 | 52.8% |
-| 8 | 31,017,809 | 59,820,337 | 48.2% |
-| total | 258,478,632 | 559,009,321 | 53.8% |
-
-Largest sizes (`world_1.largest()`): 300 deployments, 100 packages, 600 advisories, 180 days.
+Default sizes (world_2: 200 deployments, 60 packages over four ecosystems, 400 advisories, 90
+days, half of stage 1's slots):
 
 | seed | ours | starting policy | lower by |
 |---:|---:|---:|---:|
-| 1 | 122,169,852 | 237,703,958 | 48.6% |
-| 2 | 72,378,441 | 183,097,991 | 60.5% |
-| 3 | 124,251,577 | 245,860,043 | 49.5% |
+| 1 | 36,021,492 | 86,292,676 | 58.3% |
+| 2 | 14,835,293 | 33,545,621 | 55.8% |
+| 3 | 19,864,724 | 54,541,659 | 63.6% |
+| 4 | 16,737,891 | 59,667,185 | 72.0% |
+| 5 | 22,246,323 | 59,748,301 | 62.8% |
+| 6 | 14,668,672 | 34,049,282 | 56.9% |
+| total | 124,374,395 | 327,844,724 | 62.1% |
 
-Across all these quarters, the slowest plan took 51 ms in-process (machine loaded).
+Largest sizes (`world_2.largest()`):
 
-### How the planner was tuned
+| seed | ours | starting policy | lower by |
+|---:|---:|---:|---:|
+| 1 | 61,386,367 | 192,218,680 | 68.1% |
+| 2 | 62,169,500 | 176,264,877 | 64.7% |
 
-Each candidate upgrade is scored by the expected weight it removes over a horizon: the days
-until the deployment's next window, plus `LOOKAHEAD_DAYS`. Seeds 1-3 picked the shape of the
-horizon. Seeds 4-8 then checked the choice:
+The slowest plan in these quarters took 110 ms in-process.
 
-| horizon | seeds 1-3 | seeds 4-8 |
-|---|---:|---:|
-| next window only | 128.2 M | 181.1 M |
-| 1 day (weight today) | 112.1 M | — |
-| constant 7 days | 105.6 M | 154.8 M |
-| next window + 4 | — | 154.9 M |
-| next window + 6 | 103.8 M | 154.7 M |
-| next window + 8 | — | 154.9 M |
-| next window + 20 | 106.4 M | 160.2 M |
+### The planner
 
-Offsets from +4 to +8 form a plateau. +6 sits in the middle of it.
+Each (deployment, package) proposes its best target. `scoring.py` values a target by the
+expected weight it removes over a horizon:
+- the horizon is the days to the next day the deployment may be patched (windows and
+  freezes) plus `LOOKAHEAD_DAYS` (6);
+- the value counts overdue and exploitation (as an expectation);
+- the weight the target would open is subtracted.
 
-As a reference point, with unlimited slots the same planner loses about 6-7 M per
-default-size quarter (seeds 1-3). Most of the remaining loss comes from scarce slots, not from
-exposures that cannot be fixed.
+A non-plain (package, version) slot is worth the summed positive scores of the pairs
+proposing it. Slots are opened most valuable first. Rule 4 then fills any slot left. Last,
+pairs not yet served join an open slot of their package for free, when that version still
+helps them.
+
+Two knobs were measured on seeds 1-3:
+- Offering up to 4 targets per pair to the slots, instead of the best one, gave the same loss
+  on every seed, so only the best is offered.
+- `LOOKAHEAD_DAYS` 3, 6 and 10 gave 72.3 M, 70.7 M and 71.2 M.
 
 ## Domain timings at the worst data volume: `stress.py`
 
@@ -82,59 +87,29 @@ exposures that cannot be fixed.
     python tools/stress.py --skew 1 2900
 
 Every shape uses spec §2's limits: 300 deployments, all patched every day, and 600
-advisories.
-- spread: 3,000 releases; each deployment runs 30 packages; the advisories cover nearly every
-  release. This gives 54,000 open exposures and 9,000 candidate (deployment, package) pairs.
-- skew: K packages with N releases each; every deployment runs a random release of each one;
-  every advisory has one random range. This gives 46,000-48,000 open exposures. It is the
-  inspector's reproduction of finding B1.
+advisories. The packages take the four ecosystems in turn, so plans share slots.
+- spread: each deployment runs 30 of 100 packages. This gives 54,000 open exposures.
+- skew: K packages with N releases each, random ranges and random running releases. This
+  gives 46,000-48,000 open exposures.
 
-The planner's cost follows a pair's held advisories, not the package's releases. Each
-package's release order and advisory spans are indexed once per change (`catalog.index`). The
-best target then comes from a range-minimum sweep (`planner._Scorer`). Publishing an advisory
-tests only that advisory against each deployment running the package.
+Measured in-process on the development machine while other seats' builds ran, so single
+runs vary a lot. Each figure is the fastest of 5 or 20 runs, with the slowest in brackets.
 
-Measured in-process on the development machine, with other seats' builds running. Each
-figure is the fastest of 5 or 20 runs, with the slowest in brackets.
-
-| call | spread 100x30 | skew 30x96 | skew 10x290 | skew 1x2900 |
+| call (ms) | spread 100x30 | skew 30x96 | skew 10x290 | skew 1x2900 |
 |---|---:|---:|---:|---:|
-| plan, 1,000 slots | 97 (110) | 101 (245) | 93 (105) | 97 (106) |
-| plan, 36 slots | 97 (116) | 101 (114) | 94 (104) | 97 (113) |
-| release, then plan (index rebuilt) | 101 (107) | 114 (126) | 105 (112) | 107 (110) |
-| publish an advisory (90 / 300 runners) | 0.2 (2.0) | 0.4 (0.8) | 0.4 (0.6) | 0.7 (2.6) |
+| plan, 1,000 slots | 99 (130) | 143 (153) | 122 (143) | 127 (143) |
+| plan, 36 slots | 81 (115) | 139 (182) | 105 (273) | 104 (131) |
+| release, then plan (index rebuilt) | 80 (111) | 180 (263) | 162 (313) | 125 (152) |
+| publish an advisory (90 / 300 runners) | 0.2 (2.0) | 0.9 (3.3) | 1.8 (7.2) | 0.9 (2.6) |
 | summary (running totals) | < 0.05 | < 0.05 | < 0.05 | < 0.05 |
-| first page of 500 exposures (first sort after build) | 13 | 18 | 16 | 6 |
-| later page of 500 / one team / one deployment | 0.7 / 0.3 / 0.1 | | | 0.4 / 0.2 / 0.1 |
-| a scan that opens or closes 180 exposures, then a page of 500 | 4.3 (23) | | | 1.0 (4.6) |
-| `to_state` / `from_state` | 36 / 457 | 26 / 405 | 28 / 406 | 35 / 527 |
+| first page of 500 exposures (first sort) | 14 | 15 | 35 | 7 |
+| `to_state` / `from_state` | 67 / 690 | 44 / 813 | 37 / 745 | 46 / 664 |
 
-The 30x96 and 10x290 columns come from the B1 fix (0f3f7ba). The other two columns were
-measured again after the B3 fix.
+The CPU time of a plan (`time.process_time`, fastest of 5) was 78 ms (spread), 109 ms
+(10x290), 109 ms (1x2900) and 141 ms (30x96).
 
-The summary keeps running totals per fix-by day (`ledger.RiskLedger`), updated when an
-exposure opens or closes, when an advisory is flagged exploited and when a criticality
-changes. A summary call then costs the number of distinct fix-by days, not the number of
-exposures. Before (0f3f7ba): 17-19 ms per call at 46,000-54,000 exposures, about 35 ms over
-HTTP. `test_ledger.py` compares the totals with a full recount of spec §11 after every step of
-40 random histories of releases, advisories, scans, flags, changes and day advances,
-including after a `to_state`/`from_state` round trip.
-
-The other read paths:
-- The sorted list of open exposures is kept current as exposures open and close. It is no
-  longer re-sorted after each write; it is sorted only on its first use after a
-  `from_state`.
-- A team's or one deployment's listing walks only those deployments' exposures, not the whole
-  fleet.
-
-Before the fix (c6e91df), on the same shapes:
-- plan: about 90 ms (spread), 0.9-1.35 s (30x96), 2.2-2.7 s (10x290), about 20 s (1x2900);
-- advisory publish with 90 runners: 44 ms.
-
-Measured back to back on this machine, the spread plan took 95 ms (min of 10) before the fix
-and 93-99 ms after it.
-
-The fix changed no plan: the loss tables above came out identical on every seed after it.
-The B3 fix changed no plan either: the same loss again on seeds 1-8 and largest 1-3.
-Real quarters are much lighter than these shapes: their slowest plan was 51 ms, measured
-while the machine was loaded.
+Two things keep plans cheap:
+- Deployments that run the same release with the same exposures and horizon share one
+  computation of their scores.
+- A sweep piece whose correction alone already exceeds the best penalty so far is skipped
+  without a range-minimum query.

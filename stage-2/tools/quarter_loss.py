@@ -3,12 +3,14 @@ in-process, once with the service's planner and once with the starting policy (s
 and print each quarter's loss (spec §11) and the slowest plan.
 
     python tools/quarter_loss.py --tests <challenges/exposure/test> --seeds 1-5 [--largest]
+        [--stage 2]
 
 Needs `httpx` importable (the simulator module imports it). Run from the stage folder.
 """
 from __future__ import annotations
 
 import argparse
+import importlib
 import pathlib
 import sys
 import time
@@ -42,12 +44,13 @@ def main() -> None:
     """Parse the arguments, play the quarters, print one line per seed and a total."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tests", required=True, type=pathlib.Path,
-                        help="the challenge's test folder, holding world_1.py")
+                        help="the challenge's test folder, holding world_<stage>.py")
+    parser.add_argument("--stage", default=2, type=int, help="the simulator: world_<stage>")
     parser.add_argument("--seeds", default="1-5", type=seeds)
     parser.add_argument("--largest", action="store_true", help="spec §2's largest sizes")
     args = parser.parse_args()
     sys.path.insert(0, str(args.tests))
-    import world_1 as sim  # pylint: disable=import-outside-toplevel,import-error
+    sim = importlib.import_module(f"world_{args.stage}")
 
     total_ours = total_start = 0
     worst_plan = 0.0

@@ -1,4 +1,4 @@
-"""A stand-in for the HTTP service that the challenge's simulator (`world_1.World`) can play
+"""A stand-in for the HTTP service that the challenge's simulator (`world_<n>.World`) can play
 against in-process: each request goes straight to a `Fleet`. It routes only the requests the
 simulator makes and checks no tokens, so it measures plans and the domain, not the API."""
 from __future__ import annotations
@@ -10,7 +10,7 @@ from exposure.domain.fleet import DomainError, Fleet
 
 
 class InProcessService:
-    """`world_1.World`'s service interface (`reset`, `post`, `get`) over a Fleet."""
+    """`world_<n>.World`'s service interface (`reset`, `post`, `get`) over a Fleet."""
 
     def __init__(self, planner: Callable | None = None):
         self.planner = planner
@@ -46,7 +46,8 @@ class InProcessService:
         fleet, parts = self.fleet, path.strip("/").split("/")
         if parts == ["exposures"]:
             after = params.get("after")
-            return fleet.list_exposures(limit=int(params.get("limit", 100)),
+            return fleet.list_exposures(ecosystem=params.get("ecosystem"),
+                                        limit=int(params.get("limit", 100)),
                                         after=tuple(after.split("/")) if after else None)
         if parts == ["summary"]:
             return fleet.summary()
@@ -59,11 +60,18 @@ class InProcessService:
     def _post(self, parts: list[str], body: dict) -> tuple[int, dict]:  # pylint: disable=too-many-return-statements
         fleet, day = self.fleet, body.get("day")
         if parts == ["releases"]:
-            return 201, {"release": fleet.release(body["package"], body["version"], day)}
+            return 201, {"release": fleet.release(_ecosystem(body), body["package"],
+                                                  body["version"], day)}
+        if parts == ["yanks"]:
+            return 200, {"yank": fleet.yank(_ecosystem(body), body["package"], body["version"],
+                                            day)}
+        if parts == ["freezes"]:
+            return 201, {"freeze": fleet.freeze(body["deployment_id"], body["from"],
+                                                body["until"], day)}
         if parts == ["advisories"]:
             return 201, {"advisory": fleet.advise(
-                body["advisory_id"], body["package"], body["ranges"], body["severity"],
-                body["likelihood"], day)}
+                body["advisory_id"], _ecosystem(body), body["package"], body["ranges"],
+                body["severity"], body["likelihood"], day)}
         if parts == ["plans"]:
             return 201, {"plan": fleet.plan(day, body["slots"])}
         if parts == ["tokens"]:
@@ -73,9 +81,13 @@ class InProcessService:
         if parts[0] == "advisories" and parts[2:] == ["exploited"]:
             return 200, {"advisory": fleet.flag_exploited(parts[1], day)}
         if parts[0] == "deployments" and parts[2:] == ["scans"]:
-            packages = [(p["package"], p["version"]) for p in body["packages"]]
+            packages = [(_ecosystem(p), p["package"], p["version"]) for p in body["packages"]]
             return 200, {"deployment": fleet.scan(parts[1], day, packages)}
         if parts[0] == "deployments" and parts[2:] == ["changes"]:
             return 200, {"deployment": fleet.change(parts[1], day, body.get("criticality"),
                                                     body.get("windows"))}
         raise ValueError(f"not routed: POST /{'/'.join(parts)}")
+
+
+def _ecosystem(row: dict) -> str:
+    return row.get("ecosystem", "plain")

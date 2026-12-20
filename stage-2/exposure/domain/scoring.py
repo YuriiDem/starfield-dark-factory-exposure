@@ -51,7 +51,7 @@ class PairScore:  # pylint: disable=too-many-instance-attributes
     corrections: list[tuple[list[tuple[int, int]], int]]   # (spans, e_held - e_fresh)
     fresh: RangeMin
     start: int                                  # position of the oldest newer target
-    options: list[tuple[int, int]]              # (score, position), best of each piece
+    best: tuple[int, int]                       # (score, position) of the best target
 
     def score_at(self, position: int) -> int | None:
         """The score of moving to the target at `position`, or None when it is not newer or
@@ -76,44 +76,67 @@ class Scorer:
         self._weights: dict[tuple[str, int, int], int] = {}
         self._fresh_weights: dict[tuple[str, int], int] = {}
         self._fresh: dict[tuple[Package, int], RangeMin] = {}
+        self._pairs: dict[tuple, tuple | None] = {}
 
     def pair(self, deployment: Deployment, package: Package,
              held: dict[str, Exposure]) -> PairScore | None:
         """The scores of a (deployment, package)'s targets, or None when no target newer
-        than the running release closes any of its open exposures."""
+        than the running release closes any of its open exposures. Deployments that run the
+        same release with the same exposures (fix-by days included) and horizon share one
+        computation: the scores per unit of criticality are the same."""
         index = self.catalog.index(package)
         start = index.newer_than(package[0], deployment.packages[package])
-        end = len(index.keys)
-        if start == end:
+        if start == len(index.keys):
             return None
         horizon = min(deployment.days_to_next_patch(self.day), LONGEST_WAIT) + LOOKAHEAD_DAYS
+        held_ids = sorted(held)
+        key = (package, start, horizon, tuple(held_ids), tuple([held[a].fix_by for a in held_ids]))
+        if key not in self._pairs:
+            self._pairs[key] = self._unit_pair(package, start, horizon, held_ids, held)
+        unit = self._pairs[key]
+        if unit is None:
+            return None
+        kept, corrections, fresh, (score, position) = unit
+        criticality = deployment.criticality
+        return PairScore(deployment.deployment_id, package, criticality, kept, len(held),
+                         corrections, fresh, start, (criticality * score, position))
+
+    def _unit_pair(self, package: Package, start: int, horizon: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+                   held_ids: list[str], held: dict[str, Exposure]) -> tuple | None:
+        """(kept, corrections, P table, (score, position) of the best target) per unit of
+        criticality: the sweep of the module docstring, newest target on a tie. A piece is
+        skipped when its correction alone already exceeds the best penalty so far (P is
+        never negative). None when no target closes anything."""
+        index = self.catalog.index(package)
+        end = len(index.keys)
         kept, corrections, changes = 0, [], []
-        for advisory_id in sorted(held):
+        for advisory_id in held_ids:
             mine = self.expected_weight(advisory_id, held[advisory_id].fix_by, horizon)
             kept += mine
             extra = mine - self._fresh_weight(advisory_id, horizon)
-            spans = [(max(low, start), high) for low, high in index.spans.get(advisory_id, ())
-                     if high > start]
-            corrections.append((spans, extra))
+            spans = index.spans.get(advisory_id, ())
+            corrections.append((spans, extra))       # positions below start never asked
             for low, high in spans:
-                changes += [(low, extra, 1), (high, -extra, -1)]
+                if high > start:
+                    changes.append((max(low, start), extra, 1))
+                    changes.append((high, -extra, -1))
         changes.sort()
         fresh = self._fresh_table(package, horizon)
-        options = []
-        at, extra, covering, k = start, 0, 0, 0
+        best: tuple[int, int] | None = None             # (penalty, -position)
+        at, extra, covering, k, held_count = start, 0, 0, 0, len(held_ids)
         while at < end:
             while k < len(changes) and changes[k][0] == at:
                 extra, covering, k = extra + changes[k][1], covering + changes[k][2], k + 1
             upto = min(changes[k][0], end) if k < len(changes) else end
-            if covering < len(held):
+            if covering < held_count and (best is None or extra <= best[0]):
                 penalty, position = fresh.min(at, upto)
-                options.append((deployment.criticality * (kept - penalty - extra), position))
+                candidate = (penalty + extra, -position)
+                if best is None or candidate < best:
+                    best = candidate
             at = upto
-        if not options:
+        if best is None:
             return None
-        options.sort(key=lambda o: (-o[0], -o[1]))     # best first; newest on a tie
-        return PairScore(deployment.deployment_id, package, deployment.criticality, kept,
-                         len(held), corrections, fresh, start, options)
+        return kept, corrections, fresh, (kept - best[0], -best[1])
 
     def expected_weight(self, advisory_id: str, due: int, horizon: int) -> int:
         """The expected sum, per unit of criticality and in milli-units, of an exposure's
@@ -121,7 +144,7 @@ class Scorer:
         key = (advisory_id, due, horizon)
         found = self._weights.get(key)
         if found is None:
-            prefix = self._curve(advisory_id)
+            prefix = self._curve(advisory_id, horizon)
             overdue_from = min(max(due + 1 - self.day, 0), horizon)
             total, overdue = prefix[horizon], prefix[horizon] - prefix[overdue_from]
             found = round(SCALE * self._severity(advisory_id)
@@ -160,15 +183,14 @@ class Scorer:
     def _severity(self, advisory_id: str) -> int:
         return self.catalog.advisories[advisory_id].severity
 
-    def _curve(self, advisory_id: str) -> list[float]:
+    def _curve(self, advisory_id: str, horizon: int) -> list[float]:
         """Prefix sums of the advisory's expected exploitation factor, day by day from the
-        plan day, over the longest horizon."""
-        prefix = self._curves.get(advisory_id)
-        if prefix is None:
-            advisory, prefix = self.catalog.advisories[advisory_id], [0.0]
-            for at in range(self.day, self.day + LONGEST_WAIT + LOOKAHEAD_DAYS):
+        plan day, over at least `horizon` days (extended on demand)."""
+        prefix = self._curves.setdefault(advisory_id, [0.0])
+        if len(prefix) <= horizon:
+            advisory = self.catalog.advisories[advisory_id]
+            for at in range(self.day + len(prefix) - 1, self.day + horizon):
                 prefix.append(prefix[-1] + _expected_exploit_factor(advisory, self.day, at))
-            self._curves[advisory_id] = prefix
         return prefix
 
 
