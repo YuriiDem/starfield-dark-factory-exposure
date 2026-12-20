@@ -84,6 +84,8 @@ Measured with `tests/service/measure_load.py` against the image, run with `--cpu
 |---|---|---|
 | Largest quarter (`world_1.largest()`: 300 deployments, 20 teams, 100 packages, 600 advisories, 180 days; 9,993 requests, one at a time) | slowest response 0.145 s, whole quarter 55 s | 1 s per request |
 | 1,000 requests in batches of 50 released together (exposure pages of 500, summary, deployment, scans, releases) on that state | p50 0.114 s, p99 0.251 s, max 0.269 s | 1 s per request |
+| 50 advisory publishes released together, 4 rounds, on 300 deployments × 30 of 100 packages × 30 releases (`measure_publish.py`) | p50 0.140 s, p99 0.314 s, max 0.316 s | 1 s per request |
+| 50 mixed requests released together (exposure pages, summary, scans, releases, publishes), 4 rounds, same fleet | p50 0.204 s, p99 0.390 s, max 0.392 s | 1 s per request |
 | `docker kill -s KILL`, then `docker start`, with 8,572 journal lines | healthy after 1.4 s, export unchanged | 60 s, every sent response stays true |
 | Full journal replay of that quarter without a checkpoint (in-process) | 2.4 s | 60 s |
 | `fsync` of one journal line in the container | 2.3 ms | — |
