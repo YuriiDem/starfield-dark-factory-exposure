@@ -3,7 +3,7 @@ endpoints (§4, §13) and durability (§2).
 
 A request is checked in this order, and the first failure is the response: the route (404 /
 405), the token (401), what the caller may do (403), the ids in the path (404), the body and
-the `Idempotency-Key` (422), a repeated key (the first response again, or 409
+the `Idempotency-Key` (422), ids named in the body (404, decision E6), a repeated key (the first response again, or 409
 `idempotency_key_reuse`), then `stale_time` and the state the request needs, which the domain
 checks in that order. Every response from the repeat step on is recorded and journaled.
 
@@ -152,6 +152,7 @@ class Service:
             return execute(state, endpoint, caller, ids, request.query), self.journal.flushed
         body = endpoint.validate(validation.parse_json(request.body))
         key = validation.idempotency_key(request.headers.get("idempotency-key"))
+        find_ids(state, caller, {name: body[name] for name in endpoint.body_ids})
         digest = body_digest(body)
         first = state.retries.find(caller, key, request.path, digest)
         if first is not None:

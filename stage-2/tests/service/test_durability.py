@@ -83,7 +83,7 @@ def test_an_import_of_a_foreign_document_changes_nothing(client):
     play(client)
     document = client.call("GET", "/_test/export")[1]
     tampered = {**document, "tokens": {"holders": {}, "taken": []}}
-    for bad in (tampered, {}, {"format": "exposure-state"}, [], {**document, "version": 2}):
+    for bad in (tampered, {}, {"format": "exposure-state"}, [], {**document, "version": 3}):
         assert code(client.call("POST", "/_test/import", bad)) == (422, "validation_failed")
     assert code(client.call("POST", "/_test/import", raw=b"not json")) == \
         (422, "validation_failed")

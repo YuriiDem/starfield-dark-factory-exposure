@@ -1,9 +1,13 @@
-"""The whole state of the service and its transfer document (§13, decision D15).
+"""The whole state of the service and its transfer document (§13, decisions D15 and E8).
 
 The document is a plain JSON object keyed by section, so a later stage can add sections:
-`{"format": "exposure-state", "version": 1, "fleet": ..., "tokens": ..., "retries": ...,
+`{"format": "exposure-state", "version": 2, "fleet": ..., "tokens": ..., "retries": ...,
 "digest": ...}`. The digest is the SHA-256 of the canonical JSON of every other field; an
 import refuses a document whose digest, format, version or structure does not hold.
+
+A stage-1 service exported the same envelope with `"version": 1`; such a document is imported
+too. Its fleet is read by the domain (every package in `plain`), and its completed responses
+are kept exactly as they were, so a retry of a request made before the export gets them again.
 """
 from __future__ import annotations
 
@@ -15,7 +19,8 @@ from .retries import Retries
 from .tokens import Tokens
 
 FORMAT = "exposure-state"
-VERSION = 1
+VERSION = 2
+READABLE_VERSIONS = (1, 2)      # stage 1's documents, and this stage's own
 SECTIONS = ("format", "version", "fleet", "tokens", "retries", "digest")
 
 
@@ -65,12 +70,14 @@ class State:  # pylint: disable=too-few-public-methods
         service did not produce."""
         if not isinstance(document, dict) or set(document) != set(SECTIONS):
             raise ValueError("not an exposure state document")
-        if document["format"] != FORMAT or document["version"] != VERSION:
+        version = document["version"]
+        if document["format"] != FORMAT or type(version) is not int or \
+                version not in READABLE_VERSIONS:  # pylint: disable=unidiomatic-typecheck
             raise ValueError("unknown document format or version")
         if document["digest"] != digest_of(document):
             raise ValueError("the document's digest does not match its content")
         try:
-            fleet = Fleet.from_state(document["fleet"])
+            fleet = Fleet.from_state(document["fleet"], version=version)
         except (TypeError, KeyError, AttributeError) as error:
             raise ValueError(f"fleet: {error}") from None
         return cls(fleet, Tokens.from_state(document["tokens"]),

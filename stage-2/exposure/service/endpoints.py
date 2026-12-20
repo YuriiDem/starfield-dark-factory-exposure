@@ -1,5 +1,5 @@
-"""The endpoints of the API: who may call each (§5, decision D1), how its path ids are found,
-how its body is validated, and what it does to the state.
+"""The endpoints of the API: who may call each (§5, decisions D1 and E6), how its path ids are
+found, how its body is validated, and what it does to the state.
 
 `run` functions take the state, the caller, the path ids and the validated body (POST) or the
 query (GET), and return `(status, response body)`. They raise `ApiError` or `DomainError`.
@@ -25,6 +25,8 @@ class Endpoint:
     run: Callable
     validate: Callable | None = None  # the body validator of a POST
     retried: bool = False             # needs an Idempotency-Key (§12)
+    body_ids: tuple[str, ...] = ()    # ids named in the body, checked like path ids once the
+                                      # body is valid (decision E6)
 
 
 # ---- path ids -------------------------------------------------------------------------
@@ -46,15 +48,29 @@ def find_ids(state: State, caller: str, ids: dict) -> None:
 
 # ---- feed -----------------------------------------------------------------------------
 
+def ecosystem_of(body: dict) -> str:
+    """The ecosystem a validated body names: `plain` when it names none."""
+    return body.get("ecosystem", v.DEFAULT_ECOSYSTEM)
+
+
 def post_release(state: State, _caller, _ids, body) -> tuple[int, dict]:
     """POST /releases (§6)."""
-    return 201, {"release": state.fleet.release(body["package"], body["version"], body["day"])}
+    release = state.fleet.release(ecosystem_of(body), body["package"], body["version"],
+                                  body["day"])
+    return 201, {"release": release}
+
+
+def post_yank(state: State, _caller, _ids, body) -> tuple[int, dict]:
+    """POST /yanks (stage 2)."""
+    yank = state.fleet.yank(ecosystem_of(body), body["package"], body["version"], body["day"])
+    return 200, {"yank": yank}
 
 
 def post_advisory(state: State, _caller, _ids, body) -> tuple[int, dict]:
     """POST /advisories (§7)."""
-    advisory = state.fleet.advise(body["advisory_id"], body["package"], body["ranges"],
-                                  body["severity"], body["likelihood"], body["day"])
+    advisory = state.fleet.advise(body["advisory_id"], ecosystem_of(body), body["package"],
+                                  body["ranges"], body["severity"], body["likelihood"],
+                                  body["day"])
     return 201, {"advisory": advisory}
 
 
@@ -67,7 +83,8 @@ def post_exploited(state: State, _caller, ids, body) -> tuple[int, dict]:
 
 def post_scan(state: State, _caller, ids, body) -> tuple[int, dict]:
     """POST /deployments/{deployment_id}/scans (§8)."""
-    packages = [(row["package"], row["version"]) for row in body["packages"]]
+    packages = [(ecosystem_of(row), row["package"], row["version"])
+                for row in body["packages"]]
     return 200, {"deployment": state.fleet.scan(ids["deployment_id"], body["day"], packages)}
 
 
@@ -77,6 +94,13 @@ def post_change(state: State, _caller, ids, body) -> tuple[int, dict]:
                                     criticality=body.get("criticality"),
                                     windows=body.get("windows"))
     return 200, {"deployment": deployment}
+
+
+def post_freeze(state: State, _caller, _ids, body) -> tuple[int, dict]:
+    """POST /freezes (stage 2)."""
+    freeze = state.fleet.freeze(body["deployment_id"], body["from"], body["until"],
+                                body["day"])
+    return 201, {"freeze": freeze}
 
 
 def post_token(state: State, _caller, _ids, body) -> tuple[int, dict]:
@@ -117,15 +141,17 @@ def get_summary(state: State, _caller, _ids, _query) -> tuple[int, dict]:
 
 
 def get_exposures(state: State, caller, _ids, query) -> tuple[int, dict]:
-    """GET /exposures (§9, decision D12): `deployment_id` is checked before `limit` and
-    `after`."""
+    """GET /exposures (§9, decisions D12 and S-R4): `deployment_id` is checked before
+    `limit`, `after` and `ecosystem`."""
     deployment_id = v.single(query, "deployment_id")
     if deployment_id is not None:
         find_ids(state, caller, {"deployment_id": deployment_id})
     limit = v.limit(v.single(query, "limit"))
     after = v.after(v.single(query, "after"))
+    ecosystem = v.ecosystem_filter(v.single(query, "ecosystem"))
     listed = state.fleet.list_exposures(team_id=team_of_caller(caller),
-                                        deployment_id=deployment_id, limit=limit, after=after)
+                                        deployment_id=deployment_id, ecosystem=ecosystem,
+                                        limit=limit, after=after)
     return 200, listed
 
 
@@ -135,6 +161,7 @@ OPS_AND_TEAM = frozenset({OPS, "team"})
 
 ENDPOINTS = (
     Endpoint("release", "POST", ("releases",), FEED_ONLY, post_release, v.release_body, True),
+    Endpoint("yank", "POST", ("yanks",), FEED_ONLY, post_yank, v.yank_body, True),
     Endpoint("advisory", "POST", ("advisories",), FEED_ONLY, post_advisory, v.advisory_body,
              True),
     Endpoint("exploited", "POST", ("advisories", "{advisory_id}", "exploited"), FEED_ONLY,
@@ -143,6 +170,8 @@ ENDPOINTS = (
              frozenset({"scanner"}), post_scan, v.scan_body, True),
     Endpoint("change", "POST", ("deployments", "{deployment_id}", "changes"), OPS_ONLY,
              post_change, v.change_body, True),
+    Endpoint("freeze", "POST", ("freezes",), OPS_AND_TEAM, post_freeze, v.freeze_body, True,
+             body_ids=("deployment_id",)),
     Endpoint("token", "POST", ("tokens",), OPS_ONLY, post_token, v.token_body, True),
     Endpoint("plan", "POST", ("plans",), OPS_ONLY, post_plan, v.plan_body, True),
     Endpoint("get_deployment", "GET", ("deployments", "{deployment_id}"), OPS_AND_TEAM,

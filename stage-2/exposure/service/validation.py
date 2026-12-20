@@ -1,4 +1,5 @@
-"""Validation of every request body, header and query the service reads (spec §3-§12).
+"""Validation of every request body, header and query the service reads (spec §3-§12 and
+stage 2: ecosystems, yanks and freezes).
 
 Each `*_body` function takes the parsed JSON body and returns its values, or raises a 422
 `validation_failed` `ApiError`. Integers are JSON integers only: booleans, floats (even `5.0`)
@@ -10,11 +11,13 @@ from __future__ import annotations
 import json
 import re
 
+from ..domain import versions
 from .errors import invalid
 
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+DEFAULT_ECOSYSTEM = "plain"
 ROLES = ("feed", "scanner")
 MOST_RANGES = 10
 MOST_SLOTS = 1000
@@ -95,12 +98,22 @@ def package(value, name: str = "package") -> str:
     return text(value, name, PACKAGE)
 
 
-def version(value, name: str = "version") -> tuple[int, int, int]:
-    """A version as comparable numbers (§3)."""
-    found = VERSION.fullmatch(value) if isinstance(value, str) else None
-    if not found:
-        raise invalid(f"{name} must be a version MAJOR.MINOR.PATCH")
-    return tuple(int(part) for part in found.groups())
+def ecosystem(body: dict) -> str:
+    """A body's optional `ecosystem`: absent is `plain`; otherwise one of the four names."""
+    value = body.get("ecosystem", DEFAULT_ECOSYSTEM)
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        raise invalid(f"ecosystem must be one of {', '.join(ECOSYSTEMS)}")
+    return value
+
+
+def version(value, in_ecosystem: str, name: str = "version"):
+    """A version of `in_ecosystem`, as the domain's comparable key (stage 2, Versions)."""
+    if not isinstance(value, str):
+        raise invalid(f"{name} must be a string")
+    try:
+        return versions.order_key(in_ecosystem, value)
+    except ValueError:
+        raise invalid(f"{name} {value[:80]!r} is not a {in_ecosystem} version") from None
 
 
 def windows(value) -> list[int]:
@@ -123,20 +136,25 @@ def criticality(value) -> int:
 
 def release_body(body) -> dict:
     """POST /releases (§6)."""
-    fields(body, "the body", ("package", "version", "day"))
+    fields(body, "the body", ("package", "version", "day"), ("ecosystem",))
     package(body["package"])
-    version(body["version"])
+    version(body["version"], ecosystem(body))
     day(body["day"])
     return body
 
 
-def _range(value, index: int) -> dict:
+def yank_body(body) -> dict:
+    """POST /yanks: a release, named as for POST /releases."""
+    return release_body(body)
+
+
+def _range(value, index: int, in_ecosystem: str) -> dict:
     what = f"range {index}"
     fields(value, what, ("introduced", "fixed"))
     bounds = {}
     for end in ("introduced", "fixed"):
         if value[end] is not None:
-            bounds[end] = version(value[end], f"{what} {end}")
+            bounds[end] = version(value[end], in_ecosystem, f"{what} {end}")
     if len(bounds) == 2 and not bounds["introduced"] < bounds["fixed"]:
         raise invalid(f"{what}: introduced must be older than fixed")
     return value
@@ -145,14 +163,15 @@ def _range(value, index: int) -> dict:
 def advisory_body(body) -> dict:
     """POST /advisories (§7)."""
     fields(body, "the body", ("advisory_id", "package", "ranges", "severity", "likelihood",
-                              "day"))
+                              "day"), ("ecosystem",))
     ident(body["advisory_id"], "advisory_id")
+    in_ecosystem = ecosystem(body)
     package(body["package"])
     ranges = body["ranges"]
     if not isinstance(ranges, list) or not 1 <= len(ranges) <= MOST_RANGES:
         raise invalid(f"ranges must be a list of 1 to {MOST_RANGES} ranges")
     for index, one in enumerate(ranges):
-        _range(one, index)
+        _range(one, index, in_ecosystem)
     integer(body["severity"], "severity", 0, 100)
     integer(body["likelihood"], "likelihood", 0, 1000)
     day(body["day"])
@@ -167,7 +186,8 @@ def exploited_body(body) -> dict:
 
 
 def scan_body(body) -> dict:
-    """POST /deployments/{id}/scans (§8). A package listed twice is refused."""
+    """POST /deployments/{id}/scans (§8). A package (ecosystem and name) listed twice is
+    refused, whatever its versions."""
     fields(body, "the body", ("day", "packages"))
     day(body["day"])
     listed = body["packages"]
@@ -175,12 +195,12 @@ def scan_body(body) -> dict:
         raise invalid("packages must be a list")
     seen = set()
     for index, one in enumerate(listed):
-        fields(one, f"package entry {index}", ("package", "version"))
-        name = package(one["package"])
-        version(one["version"])
-        if name in seen:
-            raise invalid(f"package {name!r} is listed twice")
-        seen.add(name)
+        fields(one, f"package entry {index}", ("package", "version"), ("ecosystem",))
+        named = (ecosystem(one), package(one["package"]))
+        version(one["version"], named[0])
+        if named in seen:
+            raise invalid(f"package {named[0]} {named[1]} is listed twice")
+        seen.add(named)
     return body
 
 
@@ -210,6 +230,17 @@ def token_body(body) -> dict:
         ident(body["team_id"], "team_id")
     elif body["role"] not in ROLES:
         raise invalid(f"role must be one of {', '.join(ROLES)}")
+    return body
+
+
+def freeze_body(body) -> dict:
+    """POST /freezes (stage 2, decision E6): `from` at least `day`, `until` at least
+    `from`."""
+    fields(body, "the body", ("deployment_id", "from", "until", "day"))
+    ident(body["deployment_id"], "deployment_id")
+    today = day(body["day"])
+    start = integer(body["from"], "from", today)
+    integer(body["until"], "until", start)
     return body
 
 
@@ -279,6 +310,13 @@ def limit(value: str | None) -> int:
     if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= MOST_LIMIT:
         raise invalid(f"limit must be an integer from 1 to {MOST_LIMIT}")
     return int(value)
+
+
+def ecosystem_filter(value: str | None) -> str | None:
+    """`ecosystem` of GET /exposures: one of the four, or absent."""
+    if value is not None and value not in ECOSYSTEMS:
+        raise invalid(f"ecosystem must be one of {', '.join(ECOSYSTEMS)}")
+    return value
 
 
 def after(value: str | None) -> tuple[str, str] | None:
