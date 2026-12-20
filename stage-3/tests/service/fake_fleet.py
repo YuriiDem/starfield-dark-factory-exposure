@@ -1,7 +1,8 @@
 """A small stand-in for the domain's `Fleet`, so the service's own checks do not depend on the
 planner or on version orders: it keeps releases, yanks, freezes, advisories, deployments and a
-naive list of open exposures (plain versions only), and plans nothing. It follows the same
-contract: deterministic, refuses before changing anything."""
+naive list of open exposures (plain versions only), and plans nothing. It reads the past only
+as far as checking `as_of` (it answers with the present). It follows the same contract:
+deterministic, refuses before changing anything."""
 from __future__ import annotations
 
 import copy
@@ -35,22 +36,34 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
                                                          "last_scan_day": None}
                                     for d in body["deployments"]},
                     "releases": [], "yanks": [], "freezes": [], "advisories": {},
-                    "exposures": {}, "plans": {}})
+                    "exposures": {}, "plans": {}, "floor": 0})
 
     def to_state(self) -> dict:
         """A copy of the whole state."""
         return copy.deepcopy(self.state)
 
     @classmethod
-    def from_state(cls, state: dict, version: int = 2) -> "FakeFleet":
-        """The fleet `to_state` gave; a version 1 state has no yanks or freezes."""
+    def from_state(cls, state: dict, version: int = 3) -> "FakeFleet":
+        """The fleet `to_state` gave; a version 1 state has no yanks or freezes, and the past
+        of an earlier version can be read from its highest day on."""
         if not isinstance(state, dict) or "day" not in state:
             raise ValueError("not a fleet")
         state = copy.deepcopy(state)
         if version == 1:
             state.setdefault("yanks", [])
             state.setdefault("freezes", [])
+        if version < 3:
+            state["floor"] = state["day"]
         return cls(state)
+
+    @property
+    def history_floor(self) -> int:
+        """The first day the past can be read at."""
+        return self.state["floor"]
+
+    def _check_as_of(self, as_of) -> None:
+        if as_of is not None and not self.state["floor"] <= as_of <= self.state["day"]:
+            raise DomainError(422, "validation_failed", "as_of out of range")
 
     @property
     def highest_day(self) -> int:
@@ -82,14 +95,16 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
         """Whether the advisory exists."""
         return advisory_id in self.state["advisories"]
 
-    def release(self, ecosystem: str, package: str, version: str, day: int) -> dict:
+    def release(self, ecosystem: str, package: str, version: str, day: int,  # pylint: disable=too-many-arguments
+                requires=None) -> dict:
         """Publish a release."""
         self.check_day(day)
         if [ecosystem, package, version] in self.state["releases"]:
             raise DomainError(409, "already_released", "released")
         self.state["releases"].append([ecosystem, package, version])
         self.accept_day(day)
-        return {"ecosystem": ecosystem, "package": package, "version": version, "day": day}
+        return {"ecosystem": ecosystem, "package": package, "version": version, "day": day,
+                "requires": list(requires or [])}
 
     def yank(self, ecosystem: str, package: str, version: str, day: int) -> dict:
         """Yank a release."""
@@ -183,22 +198,25 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
                                      "opened_day": before["opened_day"] if before else day}
         self.state["exposures"] = held
 
-    def get_deployment(self, deployment_id: str) -> dict:
+    def get_deployment(self, deployment_id: str, as_of=None) -> dict:
         """The deployment record."""
+        self._check_as_of(as_of)
         return copy.deepcopy(self.state["deployments"][deployment_id])
 
     def get_advisory(self, advisory_id: str) -> dict:
         """The advisory record."""
         return dict(self.state["advisories"][advisory_id])
 
-    def summary(self) -> dict:
+    def summary(self, as_of=None) -> dict:
         """Counts only."""
+        self._check_as_of(as_of)
         return {"day": self.state["day"], "open_exposures": len(self.state["exposures"]),
                 "overdue": 0, "exploited_open": 0, "risk": 0}
 
     def list_exposures(self, team_id=None, deployment_id=None, ecosystem=None, limit=100,  # pylint: disable=too-many-arguments
-                       after=None) -> dict:
+                       after=None, as_of=None) -> dict:
         """Open exposures in order."""
+        self._check_as_of(as_of)
         rows = []
         for key in sorted(self.state["exposures"], key=lambda k: tuple(k.split("/"))):
             d, a = key.split("/")
@@ -208,5 +226,5 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
                     (ecosystem is not None and held["ecosystem"] != ecosystem) or \
                     (after is not None and (d, a) <= tuple(after)):
                 continue
-            rows.append({"deployment_id": d, "advisory_id": a, **held})
+            rows.append({"deployment_id": d, "advisory_id": a, **held, "via": []})
         return {"exposures": rows[:limit], "has_more": len(rows) > limit}

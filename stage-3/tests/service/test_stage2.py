@@ -24,7 +24,7 @@ def test_an_unknown_ecosystem_is_422(client, ecosystem):
 
 def test_no_ecosystem_is_plain(client):
     assert release(client) == (201, {"release": {"ecosystem": "plain", "package": "libz",
-                                                 "version": "1.0.0", "day": 0}})
+                                                 "version": "1.0.0", "day": 0, "requires": []}})
     assert release(client, ecosystem="wren")[0] == 201
 
 
@@ -167,7 +167,7 @@ def test_a_stage1_document_is_imported_and_its_responses_repeat(client, tmp_path
     old["digest"] = digest_of(old)
     assert client.call("POST", "/_test/import", old) == (204, None)
     assert release(client, "1.0.0", key="before") == first
-    assert client.call("GET", "/_test/export")[1]["version"] == 2
+    assert client.call("GET", "/_test/export")[1]["version"] == 3
     tampered = {**old, "version": 1, "digest": "0" * 64}
     assert code(client.call("POST", "/_test/import", tampered)) == (422, "validation_failed")
     assert code(client.call("POST", "/_test/import", {**old, "version": True})) == \

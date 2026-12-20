@@ -93,6 +93,8 @@
     cell(row, null, exposure.advisory_id, "Advisory");
     cell(row, `${id}-package`, `${exposure.ecosystem} ${exposure.package}`, "Package");
     cell(row, `${id}-version`, exposure.version, "Version");
+    const via = Array.isArray(exposure.via) && exposure.via.length ? exposure.via.join(", ") : "—";
+    cell(row, `${id}-via`, via, "Via");
     cell(row, `${id}-due`, exposure.fix_by, "Fix by");
     const state = stateOf(exposure);
     const badge = cell(row, `${id}-state`, state, "State");

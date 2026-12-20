@@ -24,7 +24,7 @@ def tid(name):
 def exposure(deployment_id, advisory_id, ecosystem="heron", **changes):
     row = {"deployment_id": deployment_id, "advisory_id": advisory_id, "ecosystem": ecosystem,
            "package": "libz", "version": "1.9", "opened_day": 4, "fix_by": 34,
-           "exploited": False, "overdue": False}
+           "exploited": False, "overdue": False, "via": ["api", "worker"]}
     return {**row, **changes}
 
 
@@ -125,6 +125,7 @@ def test_open_shows_the_summary_and_rows(page):
             ("exposure-d1/A1", "exposure-d1/A2", "exposure-d2/A1")] == \
         ["open", "exploited", "overdue"]
     assert page.inner_text(tid("exposure-d2/A1-version")).strip() == "2:0.9~rc1-1"
+    assert page.inner_text(tid("exposure-d1/A1-via")).strip() == "api, worker"
     assert not page.locator(tid("dashboard-error")).is_visible()
     assert all(path in ("/summary", "/exposures") for path, _, _ in api.seen)
     assert all(OPS not in json.dumps(query) for _, query, _ in api.seen)

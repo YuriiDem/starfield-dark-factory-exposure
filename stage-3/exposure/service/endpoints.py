@@ -56,7 +56,7 @@ def ecosystem_of(body: dict) -> str:
 def post_release(state: State, _caller, _ids, body) -> tuple[int, dict]:
     """POST /releases (§6)."""
     release = state.fleet.release(ecosystem_of(body), body["package"], body["version"],
-                                  body["day"])
+                                  body["day"], requires=body.get("requires"))
     return 201, {"release": release}
 
 
@@ -125,9 +125,10 @@ def post_plan(state: State, _caller, _ids, body) -> tuple[int, dict]:
 
 # ---- reads ----------------------------------------------------------------------------
 
-def get_deployment(state: State, _caller, ids, _query) -> tuple[int, dict]:
-    """GET /deployments/{deployment_id} (§8)."""
-    return 200, {"deployment": state.fleet.get_deployment(ids["deployment_id"])}
+def get_deployment(state: State, _caller, ids, query) -> tuple[int, dict]:
+    """GET /deployments/{deployment_id} (§8; stage 3: `as_of`)."""
+    as_of = v.as_of(v.single(query, "as_of"))
+    return 200, {"deployment": state.fleet.get_deployment(ids["deployment_id"], as_of=as_of)}
 
 
 def get_advisory(state: State, _caller, ids, _query) -> tuple[int, dict]:
@@ -135,23 +136,24 @@ def get_advisory(state: State, _caller, ids, _query) -> tuple[int, dict]:
     return 200, {"advisory": state.fleet.get_advisory(ids["advisory_id"])}
 
 
-def get_summary(state: State, _caller, _ids, _query) -> tuple[int, dict]:
-    """GET /summary (§11)."""
-    return 200, state.fleet.summary()
+def get_summary(state: State, _caller, _ids, query) -> tuple[int, dict]:
+    """GET /summary (§11; stage 3: `as_of`)."""
+    return 200, state.fleet.summary(as_of=v.as_of(v.single(query, "as_of")))
 
 
 def get_exposures(state: State, caller, _ids, query) -> tuple[int, dict]:
-    """GET /exposures (§9, decisions D12 and S-R4): `deployment_id` is checked before
-    `limit`, `after` and `ecosystem`."""
+    """GET /exposures (§9, decisions D12, S-R4 and F2): `deployment_id` is checked before
+    `limit`, `after`, `ecosystem` and `as_of`."""
     deployment_id = v.single(query, "deployment_id")
     if deployment_id is not None:
         find_ids(state, caller, {"deployment_id": deployment_id})
     limit = v.limit(v.single(query, "limit"))
     after = v.after(v.single(query, "after"))
     ecosystem = v.ecosystem_filter(v.single(query, "ecosystem"))
+    as_of = v.as_of(v.single(query, "as_of"))
     listed = state.fleet.list_exposures(team_id=team_of_caller(caller),
                                         deployment_id=deployment_id, ecosystem=ecosystem,
-                                        limit=limit, after=after)
+                                        limit=limit, after=after, as_of=as_of)
     return 200, listed
 
 

@@ -1,5 +1,5 @@
 """Validation of every request body, header and query the service reads (spec §3-§12 and
-stage 2: ecosystems, yanks and freezes).
+stages 2 and 3: ecosystems, yanks, freezes, requirements and reading the past).
 
 Each `*_body` function takes the parsed JSON body and returns its values, or raises a 422
 `validation_failed` `ApiError`. Integers are JSON integers only: booleans, floats (even `5.0`)
@@ -20,6 +20,7 @@ ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 DEFAULT_ECOSYSTEM = "plain"
 ROLES = ("feed", "scanner")
 MOST_RANGES = 10
+MOST_REQUIREMENTS = 10
 MOST_SLOTS = 1000
 MOST_KEY_LENGTH = 200
 MOST_LIMIT = 500
@@ -134,22 +135,51 @@ def criticality(value) -> int:
 
 # ---- request bodies -------------------------------------------------------------------
 
-def release_body(body) -> dict:
-    """POST /releases (§6)."""
-    fields(body, "the body", ("package", "version", "day"), ("ecosystem",))
+def _named_release(body, optional: tuple = ()) -> str:
+    """The fields that name a release (an optional ecosystem, a package and a version) and
+    `day`; returns the ecosystem."""
+    fields(body, "the body", ("package", "version", "day"), ("ecosystem", *optional))
+    in_ecosystem = ecosystem(body)
     package(body["package"])
-    version(body["version"], ecosystem(body))
+    version(body["version"], in_ecosystem)
     day(body["day"])
+    return in_ecosystem
+
+
+def _requirements(value, own_package: str, in_ecosystem: str) -> None:
+    """A release's `requires` (stage 3, decision F1): at most 10 objects of exactly `package`
+    and `range`, each naming another package of the release's ecosystem at most once."""
+    if not isinstance(value, list) or len(value) > MOST_REQUIREMENTS:
+        raise invalid(f"requires must be a list of at most {MOST_REQUIREMENTS} requirements")
+    named = set()
+    for index, requirement in enumerate(value):
+        what = f"requirement {index}"
+        fields(requirement, what, ("package", "range"))
+        name = package(requirement["package"], f"{what} package")
+        if name == own_package:
+            raise invalid(f"{what} names the release's own package")
+        if name in named:
+            raise invalid(f"{what} names {name!r} a second time")
+        named.add(name)
+        _range(requirement["range"], index, in_ecosystem, what=f"{what} range")
+
+
+def release_body(body) -> dict:
+    """POST /releases (§6; stage 3: the optional `requires`)."""
+    in_ecosystem = _named_release(body, ("requires",))
+    if "requires" in body:
+        _requirements(body["requires"], body["package"], in_ecosystem)
     return body
 
 
 def yank_body(body) -> dict:
     """POST /yanks: a release, named as for POST /releases."""
-    return release_body(body)
+    _named_release(body)
+    return body
 
 
-def _range(value, index: int, in_ecosystem: str) -> dict:
-    what = f"range {index}"
+def _range(value, index: int, in_ecosystem: str, what: str | None = None) -> dict:
+    what = what or f"range {index}"
     fields(value, what, ("introduced", "fixed"))
     bounds = {}
     for end in ("introduced", "fixed"):
@@ -317,6 +347,16 @@ def ecosystem_filter(value: str | None) -> str | None:
     if value is not None and value not in ECOSYSTEMS:
         raise invalid(f"ecosystem must be one of {', '.join(ECOSYSTEMS)}")
     return value
+
+
+def as_of(value: str | None) -> int | None:
+    """`as_of` (stage 3): a day, written in decimal digits. Whether it lies between the
+    history's first day and the highest accepted day is the domain's check (decision F2)."""
+    if value is None:
+        return None
+    if not value.isascii() or not value.isdigit():
+        raise invalid("as_of must be a day: an integer from 0 to the highest accepted day")
+    return int(value)
 
 
 def after(value: str | None) -> tuple[str, str] | None:
