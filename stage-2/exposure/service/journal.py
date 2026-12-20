@@ -7,7 +7,9 @@ Three files live in the data folder:
   carries the request and its response, so a restart re-runs the request and keeps the
   response for retries. The service sends no response before its line is on disk.
 - `checkpoint.json`: from time to time, the fleet and tokens as of some journal line, so a
-  restart re-runs only the lines after it.
+  restart re-runs only the lines after it. Where the platform can fork (the container), a
+  forked child writes it from a copy-on-write snapshot, so the service holds its lock only
+  for the fork (a few ms) instead of for serialising the whole state.
 
 Lines are made durable by group commit: requests append under the service lock, then each
 waits outside it until one `fsync` covers its line.
@@ -19,6 +21,9 @@ import os
 import threading
 
 BASE, JOURNAL, CHECKPOINT = "base.json", "journal.log", "checkpoint.json"
+# The pure-Python encoder: `iterencode` lets other threads run while it works, where the C
+# encoder would hold the interpreter for the whole document (hundreds of ms at full volume).
+BACKGROUND_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
 
 
 def _sync_folder(folder: str) -> None:
@@ -34,10 +39,10 @@ def _sync_folder(folder: str) -> None:
         os.close(handle)
 
 
-def write_atomically(folder: str, name: str, chunks: list[bytes]) -> None:
+def write_atomically(folder: str, name: str, chunks, temporary_suffix: str = ".tmp") -> None:
     """Replace `folder/name` with `chunks`, so a crash leaves the old file or the new one."""
     path = os.path.join(folder, name)
-    temporary = path + ".tmp"
+    temporary = path + temporary_suffix
     with open(temporary, "wb") as out:
         for chunk in chunks:
             out.write(chunk)
@@ -149,15 +154,39 @@ class Journal:
             os.fsync(self._file.fileno())
             self.flushed = self.synced = 0
 
+    def _checkpoint_chunks(self, generation: int, seq: int, payload: bytes) -> list[bytes]:
+        return [b'{"generation":', str(generation).encode(), b',"seq":', str(seq).encode(),
+                b',"state":', payload, b"}"]
+
+    def checkpoint_in_child(self, seq: int, make_state) -> None:
+        """Fork; the child writes the checkpoint of `make_state()` as of line `seq` and exits.
+        Call under the service lock, which is held only for the fork itself. A checkpoint is
+        an optimisation: if a child fails, a restart replays more journal lines."""
+        generation = self.generation
+        pid = os.fork()
+        if pid == 0:                                      # the child: write and leave
+            code = 1
+            try:
+                payload = json.dumps(make_state(), separators=(",", ":"),
+                                     ensure_ascii=False).encode("utf-8")
+                os.fsync(self._file.fileno())             # line `seq` is on disk first
+                write_atomically(self.folder, CHECKPOINT,
+                                 self._checkpoint_chunks(generation, seq, payload),
+                                 temporary_suffix=f".{os.getpid()}.tmp")
+                code = 0
+            finally:
+                os._exit(code)                            # pylint: disable=protected-access
+        threading.Thread(target=os.waitpid, args=(pid, 0), daemon=True).start()
+
     def checkpoint(self, generation: int, seq: int, state: dict) -> None:
         """Write `state` (as of line `seq` of `generation`) as the checkpoint, once line `seq`
-        itself is on disk. Meant for a background thread: `state` must be objects nothing else
-        changes. A checkpoint of a generation that a reset has since replaced is dropped."""
-        payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        itself is on disk: the path for platforms without fork. Meant for a background thread:
+        `state` must be objects nothing else changes. A checkpoint of a generation that a reset
+        has since replaced is dropped."""
+        payload = "".join(BACKGROUND_ENCODER.iterencode(state)).encode("utf-8")
         with self._checkpoint_lock:
             if generation != self.generation:
                 return
             self.sync(seq)
-            write_atomically(self.folder, CHECKPOINT, [
-                b'{"generation":', str(generation).encode(), b',"seq":', str(seq).encode(),
-                b',"state":', payload, b"}"])
+            write_atomically(self.folder, CHECKPOINT,
+                             self._checkpoint_chunks(generation, seq, payload))

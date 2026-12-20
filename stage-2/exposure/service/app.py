@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sys
 import threading
 import traceback
@@ -169,11 +170,16 @@ class Service:
         return response, seq
 
     def _checkpoint(self, seq: int) -> None:
-        # `to_state` returns fresh objects (the Fleet contract), so they are written out in
-        # the background while later requests change the fleet.
-        state = {"fleet": self.state.fleet.to_state(), "tokens": self.state.tokens.to_state()}
+        state = self.state
+        if hasattr(os, "fork"):
+            self.journal.checkpoint_in_child(seq, lambda: {
+                "fleet": state.fleet.to_state(), "tokens": state.tokens.to_state()})
+            return
+        # Without fork: `to_state` returns fresh objects (the Fleet contract), so they are
+        # written out in the background while later requests change the fleet.
+        snapshot = {"fleet": state.fleet.to_state(), "tokens": state.tokens.to_state()}
         threading.Thread(target=self.journal.checkpoint,
-                         args=(self.journal.generation, seq, state), daemon=True).start()
+                         args=(self.journal.generation, seq, snapshot), daemon=True).start()
 
     # ---- /health and /_test/ ------------------------------------------------------------
 

@@ -1,9 +1,9 @@
 """Measure the running service against spec §2's limits (not a pytest check).
 
-    python tests/service/measure_load.py <base-url> <challenge-test-folder> [<container>]
+    python tests/service/measure_load.py <base-url> <challenge-test-folder> <stage> [<container>]
 
-1. Plays the largest quarter `world_1.largest()` allows through the challenge's simulator and
-   reports the slowest response.
+1. Plays the largest quarter `world_1.largest()` allows through the challenge's simulator of
+   `<stage>` (`world_<stage>.py`) and reports the slowest response.
 2. Sends 50 requests at a time (reads and writes mixed) on top of that state and reports the
    latency spread.
 3. With a container name: kills the container (SIGKILL), starts it, and reports the time to
@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import importlib
 import statistics
 import subprocess
 import sys
@@ -21,10 +22,9 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 
 
-def play_quarter(base_url: str, world) -> dict:
+def play_quarter(base_url: str, world, sizes: dict) -> dict:
     """Phase 1: the largest quarter, sequentially, as the scorer plays it."""
-    quarter = world.make_quarter(11, **{k: v for k, v in world.largest().items()
-                                        if k != "days"}, days=world.largest()["days"])
+    quarter = world.make_quarter(11, **sizes)
     service = world.Http(base_url)
     started = time.monotonic()
     played = world.World(quarter, service)
@@ -57,7 +57,7 @@ def burst(base_url: str, played, rounds: int = 20) -> dict:
             return client.get(f"/deployments/{deployment}",
                               headers={"Authorization": f"Bearer {ops}"})
         if kind == 3:
-            packages = [{"package": p, "version": v} for p, v in
+            packages = [{**played.named(p), "version": v} for p, v in
                         sorted((played.reported[deployment] or {}).items())]
             return client.post(f"/deployments/{deployment}/scans",
                                json={"day": day, "packages": packages},
@@ -109,14 +109,15 @@ def kill_and_start(base_url: str, container: str) -> dict:
 
 def main() -> None:
     """Run the phases and print what they measured."""
-    base_url, folder = sys.argv[1], sys.argv[2]
+    base_url, folder, stage = sys.argv[1], sys.argv[2], sys.argv[3]
     sys.path.insert(0, folder)
-    import world_1  # pylint: disable=import-outside-toplevel
-    quarter = play_quarter(base_url, world_1)
+    world = importlib.import_module(f"world_{stage}")
+    sizes = importlib.import_module("world_1").largest()
+    quarter = play_quarter(base_url, world, sizes)
     print("quarter:", quarter["result"], flush=True)
     print("burst:", burst(base_url, quarter["world"]), flush=True)
-    if len(sys.argv) > 3:
-        print("restart:", kill_and_start(base_url, sys.argv[3]), flush=True)
+    if len(sys.argv) > 4:
+        print("restart:", kill_and_start(base_url, sys.argv[4]), flush=True)
 
 
 if __name__ == "__main__":
