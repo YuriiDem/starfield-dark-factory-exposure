@@ -45,7 +45,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tests", required=True, type=pathlib.Path,
                         help="the challenge's test folder, holding world_<stage>.py")
-    parser.add_argument("--stage", default=2, type=int, help="the simulator: world_<stage>")
+    parser.add_argument("--stage", default=3, type=int, help="the simulator: world_<stage>")
+    parser.add_argument("--profile", default=None,
+                        help="stage 3: standard, shared or staggered (make_quarter's profile)")
     parser.add_argument("--seeds", default="1-5", type=seeds)
     parser.add_argument("--largest", action="store_true", help="spec §2's largest sizes")
     args = parser.parse_args()
@@ -55,7 +57,10 @@ def main() -> None:
     total_ours = total_start = 0
     worst_plan = 0.0
     for seed in args.seeds:
-        quarter = sim.make_quarter(seed, **(sim.largest() if args.largest else {}))
+        profile = {} if args.profile is None else {"profile": args.profile}
+        sizes = (sim.largest(args.profile) if args.profile else sim.largest()) \
+            if args.largest else {}
+        quarter = sim.make_quarter(seed, **sizes, **profile)
         ours, plan_s, wall = play(sim, quarter)
         start, _, _ = play(sim, quarter, starting_policy)
         total_ours, total_start = total_ours + ours, total_start + start

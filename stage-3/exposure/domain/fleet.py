@@ -1,6 +1,6 @@
 """The fleet: the whole domain state of the service and every operation on it.
 
-Contract with the HTTP layer (stage-1-plan.md and stage-2-plan.md, "Interface"):
+Contract with the HTTP layer (stage-1/2/3-plan.md, "Interface"):
 - No I/O, no locking, no clocks, no randomness: the same calls give the same state, so the
   service can rebuild the fleet by replaying its journal of commands.
 - Inputs arrive already validated for type, shape and regex by the caller; the fleet still
@@ -10,6 +10,9 @@ Contract with the HTTP layer (stage-1-plan.md and stage-2-plan.md, "Interface"):
   tokens) call `accept_day` once they succeed.
 - A package is (ecosystem, name); versions compare in the ecosystem's order, and a version
   written another way is the same version (`versions.order_key`).
+- Reads take `as_of` (stage 3): the fleet as it stood at the end of that day. When the
+  highest day moves on, the summary's totals of the day it leaves are kept (`_ended`); the
+  exposures and deployments keep their own history.
 - Returned dicts are fresh JSON-able objects shaped as the spec's response bodies (without the
   outer `{"deployment": ...}` wrapper).
 """
@@ -19,16 +22,20 @@ import bisect
 import itertools
 from typing import Iterator
 
+from . import graph
 from . import state as state_document
 from .catalog import Advisory, Catalog, Package
 from .deployments import Deployment
 from .errors import DomainError
 from .exposures import Exposure, ExposureBook
+from .ledger import FrozenTotals
 from .planner import plan_upgrades
 from .risk import EXPLOITED_FACTOR, fix_by
 from .versions import ECOSYSTEMS, inside, is_range, is_version
 
 __all__ = ["Fleet", "DomainError"]
+
+MOST_REQUIRES = 10
 
 
 class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
@@ -45,6 +52,8 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.changes: list[dict] = []                # every change, in order
         self.freezes: list[dict] = []                # every freeze, in order
         self.planner = plan_upgrades                 # tools swap in a reference policy
+        self.history_floor = 0                       # no reads of the past before this day
+        self.ended: dict[int, FrozenTotals] = {}     # day -> summary totals at its end
         self._highest = 0
         self._team_ids = set(team_ids)
         self._team_deployments: dict[str, list[str]] = {t: [] for t in team_ids}
@@ -66,9 +75,10 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return state_document.dump(self)
 
     @classmethod
-    def from_state(cls, document: dict, *, version: int = 2) -> "Fleet":
-        """The fleet `to_state` described (`version` 2), or the fleet a stage-1 service
-        described (`version` 1: every package in `plain`). ValueError for a malformed
+    def from_state(cls, document: dict, *, version: int = 3) -> "Fleet":
+        """The fleet `to_state` described (`version` 3), or the fleet a stage-2 (`version`
+        2: releases require nothing, no reads before its highest day) or stage-1 (`version`
+        1: also every package in `plain`) service described. ValueError for a malformed
         document."""
         return state_document.load(cls, document, version)
 
@@ -80,8 +90,11 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return self._highest
 
     def accept_day(self, day: int) -> None:
-        """Raise the highest accepted day to `day` (never lowers it)."""
-        self._highest = max(self._highest, day)
+        """Raise the highest accepted day to `day` (never lowers it). Call it before the
+        request's change, once nothing can refuse it."""
+        if day > self._highest:
+            self.ended[self._highest] = self.exposures.ledger.frozen()
+            self._highest = day
 
     def check_day(self, day: int) -> None:
         """Raise 409 `stale_time` when `day` is below the highest accepted day."""
@@ -107,19 +120,28 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         """Whether an advisory with this id has been published."""
         return advisory_id in self.catalog.advisories
 
+    def requires(self, package: Package, version: str) -> list[dict]:
+        """What the release of `package` at `version` requires: [{"package", "range"}]."""
+        return self.catalog.requires(package, version)
+
     # ---- feed -------------------------------------------------------------------------
 
-    def release(self, ecosystem: str, package: str, version: str, day: int) -> dict:
-        """Publish a release. -> {"ecosystem", "package", "version", "day"}.
+    def release(self, ecosystem: str, package: str, version: str, day: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                requires: list[dict] | None = None) -> dict:
+        """Publish a release. -> {"ecosystem", "package", "version", "day", "requires"}.
         409 `already_released` when the same version is released."""
         _require_version(ecosystem, version)
+        requires = [] if requires is None else requires
+        _require_requirements(ecosystem, package, requires)
         self.check_day(day)
         if self.catalog.is_released((ecosystem, package), version):
             raise DomainError(409, "already_released",
                               f"{ecosystem} {package} {version} is released")
-        self.catalog.add_release((ecosystem, package), version, day)
         self.accept_day(day)
-        return {"ecosystem": ecosystem, "package": package, "version": version, "day": day}
+        self.catalog.add_release((ecosystem, package), version, day, requires)
+        return {"ecosystem": ecosystem, "package": package, "version": version, "day": day,
+                "requires": [{"package": r["package"], "range": dict(r["range"])}
+                             for r in requires]}
 
     def yank(self, ecosystem: str, package: str, version: str, day: int) -> dict:
         """Yank a release. -> {"ecosystem", "package", "version" as released, "day"}.
@@ -134,8 +156,8 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             raise DomainError(409, "already_yanked",
                               f"{ecosystem} {package} {release.version} was yanked on day "
                               f"{release.yanked_day}")
-        self.catalog.yank((ecosystem, package), version, day)
         self.accept_day(day)
+        self.catalog.yank((ecosystem, package), version, day)
         return dict(self.catalog.yanks[-1])
 
     def advise(self, advisory_id: str, ecosystem: str, package: str,  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -149,16 +171,18 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.check_day(day)
         if self.has_advisory(advisory_id):
             raise DomainError(409, "already_exists", f"advisory {advisory_id} exists")
+        self.accept_day(day)
         advisory = Advisory(advisory_id, ecosystem, package, [dict(r) for r in ranges],
                             severity, likelihood, day)
         self.catalog.add_advisory(advisory)
         due = fix_by(day, severity)
         for deployment_id in sorted(self.runners.get(advisory.key, ())):   # only this one
-            version = self.deployments[deployment_id].packages[advisory.key]
+            deployment = self.deployments[deployment_id]
+            version = deployment.packages[advisory.key]
             if inside(ecosystem, version, advisory.ranges):
-                self.exposures.open_one(Exposure(deployment_id, advisory_id, ecosystem,
-                                                 package, version, day, due))
-        self.accept_day(day)
+                self.exposures.open_one(Exposure(
+                    deployment_id, advisory_id, ecosystem, package, version, day, due,
+                    via=list(deployment.via.get(advisory.key, []))))
         return advisory.record()
 
     def flag_exploited(self, advisory_id: str, day: int) -> dict:
@@ -170,9 +194,9 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             raise DomainError(409, "already_exploited",
                               f"advisory {advisory_id} was flagged on day "
                               f"{advisory.exploited_day}")
+        self.accept_day(day)
         advisory.exploited_day = day
         self.exposures.rebase(self.exposures.of_advisory(advisory_id))
-        self.accept_day(day)
         return advisory.record()
 
     # ---- scanner, teams and ops -------------------------------------------------------
@@ -192,16 +216,16 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             if not self.catalog.is_released(key, version):
                 raise DomainError(409, "unknown_release", f"{key[0]} {key[1]} {version} "
                                                           f"is not released")
+        self.accept_day(day)
         for key in deployment.packages:
             self.runners[key].discard(deployment_id)
         for key in running:
             self.runners.setdefault(key, set()).add(deployment_id)
-        deployment.packages = running
-        deployment.last_scan_day = day
+        deployment.scanned(day, running)
+        deployment.via = graph.via(running, self.requires)
         self._reconcile(deployment, day)
         self.scans.append({"deployment_id": deployment_id, "day": day,
                            "packages": [list(p) for p in packages]})
-        self.accept_day(day)
         return deployment.record()
 
     def change(self, deployment_id: str, day: int, criticality: int | None = None,
@@ -214,15 +238,13 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                                              or not all(0 <= w <= 6 for w in windows))):
             raise DomainError(422, "validation_failed", "not a valid change")
         self.check_day(day)
+        self.accept_day(day)
+        deployment.change(day, criticality, windows)
         if criticality is not None:
-            deployment.criticality = criticality
             self.exposures.rebase(list(self.exposures.of(deployment_id).values()))
-        if windows is not None:
-            deployment.windows = list(windows)
         self.changes.append({"deployment_id": deployment_id, "day": day,
                              "criticality": criticality,
                              "windows": None if windows is None else list(windows)})
-        self.accept_day(day)
         return deployment.record()
 
     def freeze(self, deployment_id: str, from_day: int, until_day: int, day: int) -> dict:
@@ -232,11 +254,11 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if not day <= from_day <= until_day:
             raise DomainError(422, "validation_failed", "a freeze needs day <= from <= until")
         self.check_day(day)
+        self.accept_day(day)
         deployment.freezes.append((from_day, until_day))
         record = {"deployment_id": deployment_id, "from": from_day, "until": until_day,
                   "day": day}
         self.freezes.append(record)
-        self.accept_day(day)
         return dict(record)
 
     def plan(self, day: int, slots: int) -> dict:
@@ -250,38 +272,67 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             raise DomainError(409, "already_planned", f"day {day} already has a plan")
         deployments = [self.deployments[d] for d in sorted(self.deployments)]
         upgrades = self.planner(self.catalog, deployments, self.exposures, day, slots)
+        self.accept_day(day)
         plan = {"day": day, "slots": slots, "upgrades": [u.record() for u in upgrades]}
         self.plans[day] = plan
-        self.accept_day(day)
         return _copy_plan(plan)
 
     # ---- reads ------------------------------------------------------------------------
 
-    def get_deployment(self, deployment_id: str) -> dict:
+    def get_deployment(self, deployment_id: str, as_of: int | None = None) -> dict:
         """-> {"deployment_id", "team_id", "criticality", "windows", "packages",
-        "last_scan_day"}."""
-        return self._deployment(deployment_id).record()
+        "last_scan_day"}, now or at the end of day `as_of`."""
+        deployment = self._deployment(deployment_id)
+        return deployment.record(self._past(as_of))
 
     def get_advisory(self, advisory_id: str) -> dict:
         """-> the advisory record. 404 `not_found`."""
         return self._advisory(advisory_id).record()
 
-    def summary(self) -> dict:
-        """-> {"day", "open_exposures", "overdue", "exploited_open", "risk"} (spec §11)."""
-        return {"day": self._highest, **self.exposures.ledger.totals(self._highest)}
+    def summary(self, as_of: int | None = None) -> dict:
+        """-> {"day", "open_exposures", "overdue", "exploited_open", "risk"} (spec §11), now
+        or at the end of day `as_of` with weights on that day."""
+        past = self._past(as_of)
+        if past is None:
+            return {"day": self._highest, **self.exposures.ledger.totals(self._highest)}
+        days = sorted(d for d in self.ended if d <= past)    # the day whose end holds
+        return {"day": past, **self.ended[days[-1]].totals(past)}
 
     def list_exposures(self, team_id: str | None = None, deployment_id: str | None = None,  # pylint: disable=too-many-arguments
                        ecosystem: str | None = None, limit: int = 100,
-                       after: tuple[str, str] | None = None) -> dict:
+                       after: tuple[str, str] | None = None,
+                       as_of: int | None = None) -> dict:
         """-> {"exposures": [...], "has_more": bool}: open exposures in (deployment_id,
-        advisory_id) order, only `team_id`'s deployments, `deployment_id`'s and packages in
-        `ecosystem` when given, starting after the pair `after`. 404 `not_found` for an
-        unknown deployment or another team's."""
+        advisory_id) order, now or at the end of day `as_of`, only `team_id`'s deployments,
+        `deployment_id`'s and packages in `ecosystem` when given, starting after the pair
+        `after`. 404 `not_found` for an unknown deployment or another team's, then 422 for
+        an `as_of` out of range."""
         if deployment_id is not None and (
                 not self.has_deployment(deployment_id)
                 or (team_id is not None and self.team_of(deployment_id) != team_id)):
             raise DomainError(404, "not_found", f"no deployment {deployment_id}")
+        past = self._past(as_of)
         after = None if after is None else tuple(after)
+        if past is None:
+            rows = self._open_rows(team_id, deployment_id, ecosystem, after)
+        else:
+            rows = self._past_rows(team_id, deployment_id, ecosystem, after, past)
+        page = list(itertools.islice(rows, limit + 1))
+        return {"exposures": page[:limit], "has_more": len(page) > limit}
+
+    # ---- internals --------------------------------------------------------------------
+
+    def _past(self, as_of: int | None) -> int | None:
+        """The day of a read of the past, or None for a read of now (`as_of` absent or the
+        highest day: the same answer, F3). 422 outside floor..highest."""
+        if as_of is None or as_of == self._highest:
+            return None
+        if not self.history_floor <= as_of < self._highest:
+            raise DomainError(422, "validation_failed",
+                              f"as_of must be {self.history_floor} to {self._highest}")
+        return as_of
+
+    def _open_rows(self, team_id, deployment_id, ecosystem, after) -> Iterator[dict]:
         if deployment_id is not None:
             pairs = self._pairs_of([deployment_id], after)
         elif team_id is not None:
@@ -290,13 +341,27 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             order = self.exposures.ordered()
             start = 0 if after is None else bisect.bisect_right(order, after)
             pairs = itertools.islice(order, start, None)
-        if ecosystem is not None:
-            pairs = (p for p in pairs if self.exposures.get(*p).ecosystem == ecosystem)
-        page = list(itertools.islice(pairs, limit + 1))
-        return {"exposures": [self._exposure_row(self.exposures.get(*p)) for p in page[:limit]],
-                "has_more": len(page) > limit}
+        for pair in pairs:
+            exposure = self.exposures.get(*pair)
+            if ecosystem is None or exposure.ecosystem == ecosystem:
+                yield self._exposure_row(exposure)
 
-    # ---- internals --------------------------------------------------------------------
+    def _past_rows(self, team_id, deployment_id, ecosystem, after, day) -> Iterator[dict]:  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        """Rows open at the end of `day`, walking every pair that ever had an exposure from
+        `after` on (or only those of the deployments asked for)."""
+        if deployment_id is not None or team_id is not None:
+            ids = [deployment_id] if deployment_id is not None else self._team_deployments[team_id]
+            start = 0 if after is None else bisect.bisect_left(ids, after[0])
+            pairs = ((d, a) for d in ids[start:] for a in self.exposures.ever_of(d)
+                     if after is None or (d, a) > after)
+        else:
+            order = self.exposures.ever_ordered()
+            start = 0 if after is None else bisect.bisect_right(order, after)
+            pairs = itertools.islice(order, start, None)
+        for pair in pairs:
+            exposure = self.exposures.open_at(pair, day)
+            if exposure is not None and (ecosystem is None or exposure.ecosystem == ecosystem):
+                yield self._exposure_row(exposure, day)
 
     def _pairs_of(self, deployment_ids: list[str],
                   after: tuple[str, str] | None) -> Iterator[tuple[str, str]]:
@@ -329,7 +394,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.exposures.reconcile(
             deployment.deployment_id, holding, day,
             lambda advisory_id, opened: fix_by(
-                opened, self.catalog.advisories[advisory_id].severity))
+                opened, self.catalog.advisories[advisory_id].severity), deployment.via)
 
     def _base_of(self, exposure: Exposure) -> tuple[int, bool]:
         """(base weight, exploited) of an open exposure for the summary's ledger: criticality
@@ -339,18 +404,36 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return (self.deployments[exposure.deployment_id].criticality * advisory.severity
                 * (EXPLOITED_FACTOR if exploited else 1)), exploited
 
-    def _exposure_row(self, exposure: Exposure) -> dict:
+    def _exposure_row(self, exposure: Exposure, day: int | None = None) -> dict:
+        """The exposure as the API shows it, now or at the end of `day`."""
         advisory = self.catalog.advisories[exposure.advisory_id]
+        if day is None:
+            day, (version, via) = self._highest, (exposure.version, exposure.via)
+            exploited = advisory.exploited_day is not None
+        else:
+            version, via = exposure.seen_at(day)
+            exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
         return {"deployment_id": exposure.deployment_id, "advisory_id": exposure.advisory_id,
                 "ecosystem": exposure.ecosystem, "package": exposure.package,
-                "version": exposure.version, "opened_day": exposure.opened_day,
-                "fix_by": exposure.fix_by, "exploited": advisory.exploited_day is not None,
-                "overdue": self._highest > exposure.fix_by}
+                "version": version, "via": list(via), "opened_day": exposure.opened_day,
+                "fix_by": exposure.fix_by, "exploited": exploited, "overdue": day > exposure.fix_by}
 
 
 def _require_version(ecosystem: str, version: str) -> None:
     if not is_version(ecosystem, version):
         raise DomainError(422, "validation_failed", f"not a {ecosystem} version: {version!r}")
+
+
+def _require_requirements(ecosystem: str, package: str, requires: list) -> None:
+    """A release's `requires`: at most 10 {"package", "range"}, other packages, each once."""
+    names = [r.get("package") if isinstance(r, dict) else None for r in requires] \
+        if isinstance(requires, list) else None
+    if names is None or len(requires) > MOST_REQUIRES or package in names \
+            or len(set(names)) != len(names) \
+            or not all(isinstance(r, dict) and set(r) == {"package", "range"}
+                       and isinstance(r["package"], str) and is_range(ecosystem, r["range"])
+                       for r in requires):
+        raise DomainError(422, "validation_failed", "not a valid requires")
 
 
 def _copy_plan(plan: dict) -> dict:

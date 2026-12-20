@@ -44,15 +44,17 @@ class InProcessService:
         """A GET's JSON body."""
         self.calls += 1
         fleet, parts = self.fleet, path.strip("/").split("/")
+        as_of = int(params["as_of"]) if "as_of" in params else None
         if parts == ["exposures"]:
             after = params.get("after")
             return fleet.list_exposures(ecosystem=params.get("ecosystem"),
                                         limit=int(params.get("limit", 100)),
-                                        after=tuple(after.split("/")) if after else None)
+                                        after=tuple(after.split("/")) if after else None,
+                                        as_of=as_of)
         if parts == ["summary"]:
-            return fleet.summary()
+            return fleet.summary(as_of)
         if parts[0] == "deployments":
-            return {"deployment": fleet.get_deployment(parts[1])}
+            return {"deployment": fleet.get_deployment(parts[1], as_of)}
         if parts[0] == "advisories":
             return {"advisory": fleet.get_advisory(parts[1])}
         raise ValueError(f"not routed: GET {path}")
@@ -61,7 +63,7 @@ class InProcessService:
         fleet, day = self.fleet, body.get("day")
         if parts == ["releases"]:
             return 201, {"release": fleet.release(_ecosystem(body), body["package"],
-                                                  body["version"], day)}
+                                                  body["version"], day, body.get("requires"))}
         if parts == ["yanks"]:
             return 200, {"yank": fleet.yank(_ecosystem(body), body["package"], body["version"],
                                             day)}

@@ -10,7 +10,7 @@ first use and dropped when the package gets a release, a yank or an advisory."""
 from __future__ import annotations
 
 import bisect
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .versions import inside, order_key
 
@@ -44,9 +44,11 @@ class Advisory:  # pylint: disable=too-many-instance-attributes
 
 @dataclass
 class Release:
-    """A release, as it was released."""
+    """A release, as it was released, with what it requires: [{"package", "range"}], each a
+    package of its ecosystem."""
     version: str
     day: int
+    requires: list[dict] = field(default_factory=list)
     yanked_day: int | None = None
 
 
@@ -85,10 +87,18 @@ class Catalog:
         """Whether the same version of this package has been released."""
         return self.release_of(package, version) is not None
 
-    def add_release(self, package: Package, version: str, day: int) -> None:
-        """Record a release (the caller checked it is new)."""
-        self.releases.setdefault(package, {})[order_key(package[0], version)] = \
-            Release(version, day)
+    def requires(self, package: Package, version: str) -> list[dict]:
+        """What the release that is the same version as `version` requires ([] when it is
+        not released)."""
+        release = self.release_of(package, version)
+        return release.requires if release is not None else []
+
+    def add_release(self, package: Package, version: str, day: int,
+                    requires: list[dict] | None = None) -> None:
+        """Record a release (the caller checked it is new and `requires` valid)."""
+        self.releases.setdefault(package, {})[order_key(package[0], version)] = Release(
+            version, day, [{"package": r["package"], "range": dict(r["range"])}
+                           for r in requires or ()])
         self._indexes.pop(package, None)
 
     def yank(self, package: Package, version: str, day: int) -> Release:

@@ -66,6 +66,12 @@ class PairScore:  # pylint: disable=too-many-instance-attributes
             return None
         return self.criticality * (self.kept - self.fresh.value(position) - correction)
 
+    def value_at(self, position: int) -> int:
+        """The score of moving to the target at `position`, closing something or not."""
+        correction = sum(extra for spans, extra in self.corrections
+                         if any(low <= position < high for low, high in spans))
+        return self.criticality * (self.kept - self.fresh.value(position) - correction)
+
 
 class Scorer:
     """Scores for one plan day, with caches shared by every (deployment, package)."""
@@ -88,7 +94,7 @@ class Scorer:
         start = index.newer_than(package[0], deployment.packages[package])
         if start == len(index.keys):
             return None
-        horizon = min(deployment.days_to_next_patch(self.day), LONGEST_WAIT) + LOOKAHEAD_DAYS
+        horizon = self.horizon(deployment)
         held_ids = sorted(held)
         key = (package, start, horizon, tuple(held_ids), tuple([held[a].fix_by for a in held_ids]))
         if key not in self._pairs:
@@ -137,6 +143,16 @@ class Scorer:
         if best is None:
             return None
         return kept, corrections, fresh, (kept - best[0], -best[1])
+
+    def horizon(self, deployment: Deployment) -> int:
+        """The days an exposure left open today is counted for (module docstring)."""
+        return min(deployment.days_to_next_patch(self.day), LONGEST_WAIT) + LOOKAHEAD_DAYS
+
+    def opening_cost(self, deployment: Deployment, package: Package, position: int) -> int:
+        """What moving a package without open exposures to the target at `position` costs:
+        the expected weight of the exposures it would open."""
+        table = self._fresh_table(package, self.horizon(deployment))
+        return deployment.criticality * table.value(position)
 
     def expected_weight(self, advisory_id: str, due: int, horizon: int) -> int:
         """The expected sum, per unit of criticality and in milli-units, of an exposure's

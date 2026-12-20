@@ -87,7 +87,8 @@ class StateTest(unittest.TestCase):
             self.assertRaises(ValueError, Fleet.from_state, junk)
             self.assertRaises(ValueError, Fleet.from_state, junk, version=1)
         self.assertRaises(ValueError, Fleet.from_state, good, version=1)
-        self.assertRaises(ValueError, Fleet.from_state, good, version=3)
+        self.assertRaises(ValueError, Fleet.from_state, good, version=2)
+        self.assertRaises(ValueError, Fleet.from_state, good, version=4)
 
 
 STAGE_1 = {                 # what the stage-1 service's `to_state` wrote, shape for shape

@@ -1,36 +1,43 @@
 """The daily patch plan (stage-1 spec §1 rules 3 and 4, §10; stage-2 Plans, Yanked releases,
-Freezes).
+Freezes; stage-3 Plans).
 
 Hard rules: only deployments in their windows and not frozen, only packages they run, only
 released, not yanked versions newer than the running one, at most one upgrade per
-(deployment, package), at most `slots` slots, and every slot used while some upgrade would
-still close an open exposure. A slot is one (package, version) for `wren`, `heron` and
-`crane`, shared by every deployment moving there; each `plain` upgrade is a slot of its own.
+(deployment, package), at most `slots` slots, and once a deployment's upgrades are carried
+out together, every requirement of or on an upgraded package holds (rule 3). A slot is one
+(package, version) for `wren`, `heron` and `crane`, shared by every deployment moving there;
+each `plain` upgrade is a slot of its own. Rule 4: while slots remain, no set of upgrades of
+one deployment that rule 3 allows to join the plan may close an open exposure.
 
-Choice (`scoring` values each target of each (deployment, package)):
-1. Each (deployment, package) pair proposes its best target. Each slot candidate (a non-plain
-   package and version, or one plain upgrade) is worth the sum of the positive scores of the
-   pairs proposing it; slots are opened most valuable first, serving those pairs.
-2. While slots remain, every pair with a closing target not yet served gets its best target,
-   so rule 4 holds by construction (a target in a slot already open costs nothing).
-3. Once the slots are used, every pair not served joins an open slot of its package whose
-   version still helps it: those upgrades are free.
-Every candidate here closes at least one open exposure. Scores are exact integers and every
-tie is broken by ids and positions, so the same state always gives the same plan (the service
-replays plans from its journal).
+Choice (`scoring` values each target):
+1. Each (deployment, package) with open exposures proposes its best target, together with
+   the moves of other packages of that deployment that its requirements need (`_mend`, which
+   chases broken requirements as the simulator's search does, best moves first).
+2. Proposals are taken most valuable per slot first: a shared slot is worth the summed
+   scores of the single-move proposals for it, a bundle its own value per new slot. A
+   proposal joins only if the deployment's upgrades stay consistent and the slots allow.
+3. While slots remain, every open exposure that some allowed set of upgrades of its
+   deployment would close gets such a set (`_mend` without a bound: exact), so rule 4 holds.
+4. Pairs not served join an open shared slot of their package, free, when that helps.
+Scores are exact integers and ties are broken by ids and positions, so the same state always
+gives the same plan (the service replays plans from its journal).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Callable, Iterable
 
+from . import graph
 from .catalog import Catalog, Package
 from .deployments import Deployment
 from .exposures import Exposure, ExposureBook
 from .scoring import PairScore, Scorer
 
+PROPOSAL_SEARCH = 64        # states a proposal's search may visit (rule 4's is exact)
+
 SlotKey = tuple             # (0, deployment, ecosystem, package, position) for plain,
                             # (1, ecosystem, package, position) for a shared slot
+Moves = dict                # package -> target position, one deployment's upgrades
 
 
 @dataclass(frozen=True)
@@ -50,19 +57,29 @@ class Upgrade:
 def plan_upgrades(catalog: Catalog, deployments: Iterable[Deployment], book: ExposureBook,
                   day: int, slots: int) -> list[Upgrade]:
     """The upgrades of `day`'s plan, in (deployment_id, ecosystem, package) order."""
-    scorer, pairs = Scorer(catalog, day), []
-    for deployment in deployments:
-        held = book.of(deployment.deployment_id)
-        if not held or not deployment.can_patch(day):
-            continue
-        for package, exposures in sorted(_by_package(held).items()):
+    scorer = Scorer(catalog, day)
+    patchable = [d for d in deployments if d.can_patch(day)]
+    plan = _Plan(catalog, slots)
+    pairs: dict[tuple[str, Package], PairScore] = {}
+    for deployment in patchable:
+        for package, exposures in sorted(_by_package(book.of(deployment.deployment_id)).items()):
             scored = scorer.pair(deployment, package, exposures)
             if scored is not None:
-                pairs.append(scored)
-    chosen = _choose(pairs, slots)
-    upgrades = [Upgrade(pairs[i].deployment_id, *pairs[i].package,
-                        catalog.index(pairs[i].package).versions[position])
-                for i, position in chosen.items()]
+                pairs[(deployment.deployment_id, package)] = scored
+    by_id = {d.deployment_id: d for d in patchable}
+
+    def value(deployment: Deployment, package: Package, position: int) -> int:
+        pair = pairs.get((deployment.deployment_id, package))
+        if pair is not None:
+            return pair.value_at(position)
+        return -scorer.opening_cost(deployment, package, position)
+
+    _take_proposals(plan, by_id, pairs, value)                        # 1 and 2
+    for deployment in patchable:                                      # 3. rule 4
+        _close_what_remains(plan, deployment, book.of(deployment.deployment_id))
+    _add_free_riders(plan, by_id, pairs)                              # 4
+    upgrades = [Upgrade(d, *package, catalog.index(package).versions[position])
+                for d, moves in plan.chosen.items() for package, position in moves.items()]
     return sorted(upgrades, key=lambda u: (u.deployment_id, u.ecosystem, u.package))
 
 
@@ -73,49 +90,179 @@ def _by_package(held: dict[str, Exposure]) -> dict[Package, dict[str, Exposure]]
     return grouped
 
 
-def _slot(pair: PairScore, position: int) -> SlotKey:
-    if pair.package[0] == "plain":
-        return 0, pair.deployment_id, *pair.package, position
-    return 1, *pair.package, position
+class _Plan:
+    """The plan being built: each deployment's upgrades and the slots they take."""
+
+    def __init__(self, catalog: Catalog, slots: int):
+        self.catalog, self.slots = catalog, slots
+        self.chosen: dict[str, Moves] = {}
+        self.taken: set[SlotKey] = set()
+
+    def slot(self, deployment_id: str, package: Package, position: int) -> SlotKey:
+        """The slot an upgrade takes."""
+        if package[0] == "plain":
+            return 0, deployment_id, *package, position
+        return 1, *package, position
+
+    def new_slots(self, deployment_id: str, moves: Moves) -> set[SlotKey]:
+        """The slots `moves` would add."""
+        return {self.slot(deployment_id, p, at) for p, at in moves.items()} - self.taken
+
+    def fits(self, deployment_id: str, moves: Moves) -> bool:
+        """Whether the plan with `moves` takes at most `slots` slots."""
+        return len(self.taken) + len(self.new_slots(deployment_id, moves)) <= self.slots
+
+    def full(self) -> bool:
+        """Whether every slot is taken."""
+        return len(self.taken) >= self.slots
+
+    def planned(self, deployment_id: str, package: Package) -> bool:
+        """Whether the plan already upgrades this package of this deployment."""
+        return package in self.chosen.get(deployment_id, {})
+
+    def broken(self, deployment: Deployment, moves: Moves) -> tuple | None:
+        """The first requirement of or on a moved package that breaks once the deployment's
+        upgrades and `moves` are carried out, as (holder, required, range), or None."""
+        mine = {**self.chosen.get(deployment.deployment_id, {}), **moves}
+        running = dict(deployment.packages)
+        for package, position in mine.items():
+            running[package] = self.catalog.index(package).versions[position]
+        return graph.broken(running, set(mine), self.catalog.requires)
+
+    def allows(self, deployment: Deployment, moves: Moves) -> bool:
+        """Whether rule 3 lets `moves` join the plan: new packages only, within the slots,
+        every requirement holding."""
+        return not any(self.planned(deployment.deployment_id, p) for p in moves) \
+            and self.fits(deployment.deployment_id, moves) and self.broken(deployment, moves) is None
+
+    def add(self, deployment: Deployment, moves: Moves) -> None:
+        """Add `moves` (the caller checked `allows`)."""
+        self.taken |= self.new_slots(deployment.deployment_id, moves)
+        self.chosen.setdefault(deployment.deployment_id, {}).update(moves)
 
 
-def _choose(pairs: list[PairScore], slots: int) -> dict[int, int]:
-    """pair index -> target position, taking at most `slots` slots."""
-    members: dict[SlotKey, list[tuple[int, int]]] = {}       # slot -> [(pair, score)]
-    for i, pair in enumerate(pairs):
-        score, position = pair.best
-        members.setdefault(_slot(pair, position), []).append((i, score))
-    worth = {slot: sum(score for _, score in rows if score > 0) for slot, rows in members.items()}
-    served: dict[int, int] = {}
-    opened: set[SlotKey] = set()
-    for slot in sorted((s for s in members if worth[s] > 0), key=lambda s: (-worth[s], s)):
-        if len(opened) >= slots:                              # 1. the most valuable slots
-            break
-        opened.add(slot)
-        served.update((i, slot[-1]) for i, score in members[slot] if score > 0)
-    for i in sorted(range(len(pairs)), key=lambda i: (-pairs[i].best[0], i)):
-        if len(opened) >= slots:                              # 2. rule 4: fill every slot
-            break
-        if i not in served:
-            served[i] = pairs[i].best[1]
-            opened.add(_slot(pairs[i], pairs[i].best[1]))
-    _add_free_riders(pairs, served, opened)                   # 3. free upgrades
-    return served
+def _newer(plan: _Plan, deployment: Deployment, package: Package) -> range:
+    """The target positions a package of the deployment may move to: newer than what runs,
+    and only when it runs and is not upgraded by the plan yet."""
+    if package not in deployment.packages or plan.planned(deployment.deployment_id, package):
+        return range(0)
+    index = plan.catalog.index(package)
+    return range(index.newer_than(package[0], deployment.packages[package]), len(index.keys))
 
 
-def _add_free_riders(pairs: list[PairScore], served: dict[int, int],
-                     opened: set[SlotKey]) -> None:
-    """Serve each pair not served yet by an open shared slot of its package that helps it."""
-    open_positions: dict[Package, list[int]] = {}
-    for slot in sorted(s for s in opened if s[0] == 1):
-        open_positions.setdefault((slot[1], slot[2]), []).append(slot[3])
-    for i, pair in enumerate(pairs):
-        if i in served or pair.package not in open_positions:
+def _mend(plan: _Plan, deployment: Deployment, start: Moves,  # pylint: disable=too-many-arguments
+          rank: Callable[[Package, int], int] | None = None,
+          budget: int | None = None) -> Moves | None:
+    """A set of upgrades of `deployment` containing `start` that rule 3 lets join the plan,
+    or None. A broken requirement is mended by moving the required package into the range or
+    the requiring one to any newer target, each package at most once (the simulator's search:
+    exact when `budget` is None). `rank` orders the mends, best first."""
+    seen: set[frozenset] = set()
+
+    def search(moves: Moves) -> Moves | None:
+        state = frozenset(moves.items())
+        if state in seen or (budget is not None and len(seen) >= budget):
+            return None
+        seen.add(state)
+        if any(plan.planned(deployment.deployment_id, p) for p in moves) \
+                or not plan.fits(deployment.deployment_id, moves):
+            return None
+        problem = plan.broken(deployment, moves)
+        if problem is None:
+            return moves
+        holder, required, wanted = problem
+        index = plan.catalog.index(required)
+        options = [(required, at) for at in _newer(plan, deployment, required)
+                   if required not in moves
+                   and graph.holds(required[0], index.versions[at], wanted)]
+        options += [(holder, at) for at in _newer(plan, deployment, holder) if holder not in moves]
+        if rank is not None:
+            options.sort(key=lambda o: (-rank(*o), o))
+        for package, at in options:
+            found = search({**moves, package: at})
+            if found is not None:
+                return found
+        return None
+
+    return search(dict(start))
+
+
+def _take_proposals(plan: _Plan, deployments: dict[str, Deployment],
+                    pairs: dict[tuple[str, Package], PairScore],
+                    value: Callable[[Deployment, Package, int], int]) -> None:
+    """Steps 1 and 2 of the module docstring."""
+    groups: dict[SlotKey, list[tuple[str, Moves, int]]] = {}     # single moves by slot
+    bundles: list[tuple[str, Moves, int]] = []
+    for (deployment_id, package), pair in sorted(pairs.items()):
+        deployment = deployments[deployment_id]
+        moves = _mend(plan, deployment, {package: pair.best[1]},
+                      rank=lambda p, at, d=deployment: value(d, p, at), budget=PROPOSAL_SEARCH)
+        if moves is None:
             continue
-        best = None
-        for position in open_positions[pair.package]:
+        worth = sum(value(deployment, p, at) for p, at in moves.items())
+        if worth <= 0:
+            continue
+        if len(moves) == 1:
+            groups.setdefault(plan.slot(deployment_id, package, pair.best[1]), []).append(
+                (deployment_id, moves, worth))
+        else:
+            bundles.append((deployment_id, moves, worth))
+    ranked = [(sum(w for _, _, w in rows), 0, slot, rows) for slot, rows in groups.items()]
+    ranked += [(worth / len(plan.new_slots(d, moves)), 1, (d, sorted(moves)), [(d, moves, worth)])
+               for d, moves, worth in bundles]
+    ranked.sort(key=lambda r: (-r[0], r[1], r[2]))
+    for _, _, _, rows in ranked:
+        if plan.full():
+            break
+        for deployment_id, moves, _ in rows:
+            if plan.allows(deployments[deployment_id], moves):
+                plan.add(deployments[deployment_id], moves)
+
+
+def _close_what_remains(plan: _Plan, deployment: Deployment,
+                        held: dict[str, Exposure]) -> None:
+    """Step 3 (rule 4): while slots remain, give each open exposure of the deployment whose
+    package the plan does not move yet a set of upgrades that closes it, if any exists.
+    Repeats for the deployment after each addition, since its new upgrades can make more
+    sets possible; other deployments' sets only get dearer as the plan grows."""
+    changed = True
+    while changed and not plan.full():
+        changed = False
+        for advisory_id in sorted(held):
+            exposure = held[advisory_id]
+            if plan.full():
+                return
+            if plan.planned(deployment.deployment_id, exposure.key):
+                continue
+            index = plan.catalog.index(exposure.key)
+            spans = index.spans.get(advisory_id, ())
+            for at in _newer(plan, deployment, exposure.key):
+                if any(low <= at < high for low, high in spans):
+                    continue                                  # does not close it
+                moves = _mend(plan, deployment, {exposure.key: at})
+                if moves is not None:
+                    plan.add(deployment, moves)
+                    changed = True
+                    break
+
+
+def _add_free_riders(plan: _Plan, deployments: dict[str, Deployment],
+                     pairs: dict[tuple[str, Package], PairScore]) -> None:
+    """Step 4: each pair not served joins an open shared slot of its package that helps it,
+    when rule 3 allows the single move."""
+    open_positions: dict[Package, list[int]] = {}
+    for slot in sorted(s for s in plan.taken if s[0] == 1):
+        open_positions.setdefault((slot[1], slot[2]), []).append(slot[3])
+    for (deployment_id, package), pair in sorted(pairs.items()):
+        if plan.planned(deployment_id, package) or package not in open_positions:
+            continue
+        deployment = deployments[deployment_id]
+        options = []
+        for position in open_positions[package]:
             score = pair.score_at(position)
-            if score is not None and score > 0 and (best is None or (score, position) > best):
-                best = (score, position)
-        if best is not None:
-            served[i] = best[1]
+            if score is not None and score > 0:
+                options.append((score, position))
+        for score, position in sorted(options, reverse=True):
+            if plan.allows(deployment, {package: position}):
+                plan.add(deployment, {package: position})
+                break

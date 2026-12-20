@@ -43,8 +43,30 @@ class RiskLedger:
 
     def totals(self, day: int) -> dict:
         """{"open_exposures", "overdue", "exploited_open", "risk"} on `day`."""
-        overdue = sum(c for due, c in self._count.items() if day > due)
-        late = sum(b for due, b in self._base.items() if day > due)
-        return {"open_exposures": len(self._entries), "overdue": overdue,
-                "exploited_open": self._exploited,
-                "risk": sum(self._base.values()) + (OVERDUE_FACTOR - 1) * late}
+        return self.frozen().totals(day)
+
+    def frozen(self) -> "FrozenTotals":
+        """The totals as they stand now, kept for reads of the past."""
+        return FrozenTotals(dict(self._count), dict(self._base), self._exploited)
+
+
+class FrozenTotals:
+    """The ledger's buckets at the end of a day: what a summary of that day, or of a later
+    day on which nothing happened, adds up."""
+
+    def __init__(self, count: dict[int, int], base: dict[int, int], exploited: int):
+        self.count, self.base, self.exploited = count, base, exploited
+
+    def totals(self, day: int) -> dict:
+        """{"open_exposures", "overdue", "exploited_open", "risk"} on `day`."""
+        overdue = sum(c for due, c in self.count.items() if day > due)
+        late = sum(b for due, b in self.base.items() if day > due)
+        return {"open_exposures": sum(self.count.values()), "overdue": overdue,
+                "exploited_open": self.exploited,
+                "risk": sum(self.base.values()) + (OVERDUE_FACTOR - 1) * late}
+
+    def state(self) -> dict:
+        """The buckets as stored in the state document."""
+        return {"count": [[d, c] for d, c in sorted(self.count.items())],
+                "base": [[d, b] for d, b in sorted(self.base.items())],
+                "exploited": self.exploited}
