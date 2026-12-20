@@ -1,18 +1,23 @@
-# Exposure — stage 1
+# Exposure — stage 2
 
-The HTTP service of `challenges/exposure/spec/stage-1.md`: which software each deployment
-runs, which advisories it is exposed to, and a daily patch plan. Python 3.12 standard library
-only: the image installs nothing and needs no network at run time.
+The HTTP service of `challenges/exposure/spec/stage-1.md` and `stage-2.md`. It tracks which
+software each deployment runs, in four ecosystems (`plain`, `wren`, `heron`, `crane`), which
+advisories it is exposed to, yanked releases and frozen deployments. It makes a daily patch
+plan in which upgrades of one package to one version share a slot, and it serves an
+operations dashboard at `/dashboard`. Python 3.12 standard library only: the image installs
+nothing and needs no network at run time.
 
 ## Build and start
 
-From this folder (`stage-1/`):
+From this folder (`stage-2/`):
 
 ```sh
-docker build -t exposure-stage-1 .
-docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-1
+docker build -t exposure-stage-2 .
+docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-2
 curl http://localhost:8080/health        # {"status":"ok"} once ready
 ```
+
+Then open <http://localhost:8080/dashboard> in a browser and enter the ops token.
 
 The state lives in `/data` inside the container (override with `-e EXPOSURE_DATA=<folder>`).
 It survives `docker restart`, including a kill that gives the process no time to shut down.
@@ -31,7 +36,10 @@ python -m pytest tests          # needs pytest; the service itself needs nothing
 ```
 
 - `tests/service/` checks the HTTP layer (routing, callers, validation, check order, retries,
-  tokens, durability, export/import, the server) against a stand-in fleet.
+  tokens, durability, export/import including stage-1 documents, yanks, freezes, the server)
+  against a stand-in fleet. `test_dashboard.py` drives the dashboard in Chromium through
+  Playwright and is skipped when Playwright is not installed
+  (`pip install playwright && python -m playwright install chromium`).
 - `tests/domain/` checks the domain engine.
 
 ## Layout
@@ -47,6 +55,7 @@ python -m pytest tests          # needs pytest; the service itself needs nothing
 | `exposure/service/retries.py` | Completed responses per caller and `Idempotency-Key` |
 | `exposure/service/journal.py` | Durable storage: base document, journal, checkpoints |
 | `exposure/service/state.py` | The whole state and its export/import document |
+| `exposure/service/dashboard/` | The dashboard page, script and stylesheet, served at `/dashboard` |
 | `exposure/domain/` | The domain engine: versions, fleet, exposures, risk, plans |
 
 ## How a request is handled
@@ -54,10 +63,12 @@ python -m pytest tests          # needs pytest; the service itself needs nothing
 1. Route: unknown path `404 not_found`, known path with another method
    `405 method_not_allowed`.
 2. `Authorization: Bearer <token>`: missing or unknown `401 unauthenticated`.
-3. Caller rights: `403 forbidden` (feed: releases, advisories, exploited flags; scanner: scans;
-   team: its own deployments and exposures; ops: plans, changes, tokens and every read).
+3. Caller rights: `403 forbidden` (feed: releases, yanks, advisories, exploited flags; scanner:
+   scans; team: its own deployments, exposures and freezes; ops: plans, changes, freezes,
+   tokens and every read).
 4. Path ids: unknown, or another team's deployment to a team, `404 not_found`.
-5. Body, then `Idempotency-Key` (1 to 200 characters): `422 validation_failed`.
+5. Body, then `Idempotency-Key` (1 to 200 characters): `422 validation_failed`. Then the
+   deployment a freeze names: unknown, or another team's to a team, `404 not_found`.
 6. Repeated key: same path and equal JSON body returns the first response, status and body;
    otherwise `409 idempotency_key_reuse`.
 7. `409 stale_time` for a `day` below the highest accepted day, then the state checks.
@@ -99,13 +110,45 @@ python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges
 
 ## Export and import
 
-`GET /_test/export` returns `{"format": "exposure-state", "version": 1, "fleet": ...,
+`GET /_test/export` returns `{"format": "exposure-state", "version": 2, "fleet": ...,
 "tokens": ..., "retries": ..., "digest": ...}`. `digest` is the SHA-256 of the canonical JSON
 of the other fields. `POST /_test/import` refuses anything whose format, version, digest or
 structure does not hold (`422`, nothing changes). It replaces the whole state: fleet, tokens
 held and ever held, completed responses and the highest accepted day.
 
-## Readings of the spec (conductor decisions D1-D17, plus these)
+It also accepts a document exported by the stage-1 service (`"version": 1`, same envelope and
+digest). Every package in it is in `plain`, there are no yanks or freezes, and the quarter
+goes on from the exported day. Completed responses are kept byte for byte, so a retry of a
+request made before the export gets exactly the stage-1 answer.
+
+## Dashboard
+
+`GET /dashboard` needs no token. It serves `index.html`, `dashboard.js` and `dashboard.css`
+from `exposure/service/dashboard/`, all from this service. A Content-Security-Policy of
+`default-src 'self'` keeps the page from loading anything from another host.
+
+- Enter the ops token and press **Open** (or Enter). The page reads `GET /summary` and
+  `GET /exposures?limit=50[&ecosystem=…]`. The token goes only in the `Authorization`
+  header, never in a URL.
+- The five summary figures are shown as plain decimal integers, exactly as the service sent
+  them. Below them are the first 50 open exposures in the service's order: deployment,
+  advisory, `ecosystem package`, version, fix-by day, and the state (`exploited`, else
+  `overdue`, else `open`).
+- **Ecosystem** filters the rows at once. **Refresh** reads again with the opened token and the
+  current filter.
+- A token that is not the ops token, or any failed read, shows only an error message. Every
+  figure and row is hidden and cleared, and a later successful read hides the error.
+- There are empty, loading and error states. The layout is responsive: on narrow screens
+  each row becomes a card. The page is keyboard usable, its form controls are labelled, and
+  all text is inserted as text, never as HTML.
+
+Element ids for checks (`data-testid`): `dashboard-token`, `dashboard-open`,
+`dashboard-refresh`, `dashboard-error`, `summary-day`, `summary-open-exposures`,
+`summary-overdue`, `summary-exploited-open`, `summary-risk`, `exposures-ecosystem`,
+`exposures` (its children are the rows), `exposure-{deployment_id}/{advisory_id}` and its
+`-package`, `-version`, `-due` and `-state` cells.
+
+## Readings of the spec (conductor decisions D1-D17 and E1-E10, plus these)
 
 - A JSON body with the same field twice, `NaN`/`Infinity`, or a body that is not UTF-8 is
   `422 validation_failed`.
@@ -115,3 +158,9 @@ held and ever held, completed responses and the highest accepted day.
   Any other scheme counts as a missing token (`401`).
 - `POST /tokens` checks `stale_time`, then the team (`404`), then `token_taken` (`409`).
 - Before the first reset the service has no callers: every API request is `401`.
+- `ecosystem` must be a string naming one of the four ecosystems. `null`, other types and
+  other names are `422`. A version longer than 64 characters is `422` in every ecosystem.
+- `POST /yanks` is validated like `POST /releases`. `unknown_release` and `already_yanked`
+  are state checks, after `stale_time`.
+- `POST /freezes`: `from` must be at least `day`, and `until` at least `from`. Overlapping
+  freezes are allowed. A team's keys are the team's, whichever token it uses.
