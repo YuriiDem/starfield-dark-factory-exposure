@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import pathlib
-import re
 import sys
 
 import pytest
@@ -12,7 +11,6 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from exposure.domain import versions  # noqa: E402
 from exposure.service import app as app_module  # noqa: E402
 from exposure.service import state as state_module  # noqa: E402
 from fake_fleet import FakeFleet  # noqa: E402
@@ -27,26 +25,11 @@ RESET = {
 }
 
 
-PLAIN = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
-OTHER = re.compile(r"[0-9][0-9A-Za-z.+~:!-]{0,63}")
-
-
-def stand_in_order_key(ecosystem: str, text: str) -> tuple:
-    """Version keys for these checks: `plain` as the spec orders it; other ecosystems accept
-    text that starts with a digit and order it as text. The real orders are the domain's."""
-    if ecosystem == "plain" and PLAIN.fullmatch(text):
-        return tuple(int(part) for part in text.split("."))
-    if ecosystem != "plain" and OTHER.fullmatch(text) and text.isascii():
-        return (text,)
-    raise ValueError(f"not a {ecosystem} version: {text!r}")
-
-
 @pytest.fixture(autouse=True)
 def fake_fleet(monkeypatch):
-    """Every service in these checks uses the stand-in fleet and version keys."""
+    """Every service in these checks uses the stand-in fleet."""
     monkeypatch.setattr(state_module, "Fleet", FakeFleet)
     monkeypatch.setattr(app_module, "Fleet", FakeFleet)
-    monkeypatch.setattr(versions, "order_key", stand_in_order_key, raising=False)
 
 
 class Client:
