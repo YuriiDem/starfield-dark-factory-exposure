@@ -78,34 +78,42 @@ Every response from step 6 on is recorded under (caller, key). Callers are `feed
 
 ## Durability
 
-`/data` holds `base.json` (the state document of the last reset or import), `journal.log`
-(one JSON line per completed POST since then: the request and its response) and
-`checkpoint.json` (the fleet and tokens as of a journal line, written every 1,000 lines in
-the background). No response is sent before its journal line has been `fsync`ed. Concurrent
-requests share one `fsync` (group commit). On start the service loads the base and the
+`/data` holds three files:
+
+- `base.json`: the state document of the last reset or import.
+- `journal.log`: one JSON line per completed POST since then, with the request and its response.
+- `checkpoint.json`: the fleet and tokens as of a journal line, written every 1,000 lines.
+
+No response is sent before its journal line has been `fsync`ed. Concurrent requests share one
+`fsync` (group commit). In the container a forked child writes the checkpoint from a
+copy-on-write snapshot, so the service holds its lock only for the fork, 2–4 ms measured.
+Without fork it uses a background thread. On start the service loads the base and the
 checkpoint, replays the journal lines after the checkpoint through the same domain calls,
 and drops a torn last line. That line was never answered.
 
 ## Measured limits (spec §2)
 
-Measured with `tests/service/measure_load.py` against the image, run with `--cpus=2
---memory=3g` on a Windows 11 / Docker Desktop laptop. The client is Python on the host.
+Measured against the image run with `--cpus=2 --memory=3g`, on a Windows 11 / Docker Desktop
+laptop that other agents were also using. Unless a row says otherwise, the client is Python
+on the host, going through Docker Desktop's port proxy.
 
 | What | Measured | Limit |
 |---|---|---|
-| Largest quarter (`world_1.largest()`: 300 deployments, 20 teams, 100 packages, 600 advisories, 180 days; 9,993 requests, one at a time) | slowest response 0.145 s, whole quarter 55 s | 1 s per request |
-| 1,000 requests in batches of 50 released together (exposure pages of 500, summary, deployment, scans, releases) on that state | p50 0.114 s, p99 0.251 s, max 0.269 s | 1 s per request |
-| 50 advisory publishes released together, 4 rounds, on 300 deployments × 30 of 100 packages × 30 releases (`measure_publish.py`) | p50 0.140 s, p99 0.314 s, max 0.316 s | 1 s per request |
-| 50 mixed requests released together (exposure pages, summary, scans, releases, publishes), 4 rounds, same fleet | p50 0.204 s, p99 0.390 s, max 0.392 s | 1 s per request |
-| `docker kill -s KILL`, then `docker start`, with 8,572 journal lines | healthy after 1.4 s, export unchanged | 60 s, every sent response stays true |
-| Full journal replay of that quarter without a checkpoint (in-process) | 2.4 s | 60 s |
+| Largest stage-2 quarter (`world_2.make_quarter(11, **world_1.largest())`: 300 deployments, 20 teams, 100 packages in four ecosystems, 600 advisories, 180 days; 12,317 requests, one at a time; `measure_load.py … 2`) | slowest response 0.156 s on a quiet run, whole quarter 117 s. While the machine was busy with other load, single requests reached 0.5–0.95 s. | 1 s per request |
+| 1,000 requests in batches of 50 released together (exposure pages of 500, summary, deployment, scans, releases) on that state, client in a container on the same Docker network | p50 0.115–0.125 s, p99 0.15–0.32 s, max 0.157–0.342 s (three runs) | 1 s per request |
+| The same batches with the client on the host, through the port proxy | max 0.141–0.604 s | 1 s per request |
+| 50 advisory publishes released together, 4 rounds, on 300 deployments × 30 of 100 packages × 30 releases (`measure_publish.py`) | p50 0.211 s, p99 0.457 s, max 0.459 s | 1 s per request |
+| 50 mixed requests released together (exposure pages, summary, scans, releases, publishes), 4 rounds, same fleet | p50 0.174 s, max 0.337 s | 1 s per request |
+| `docker kill -s KILL`, then `docker start`, with 11,271 journal lines | healthy after 1.85 s, export unchanged | 60 s, every sent response stays true |
+| In the container at full stage-2 volume: `to_state`, encoding, fork | 100–160 ms, 60–75 ms, 2–4 ms | — |
 | `fsync` of one journal line in the container | 2.3 ms | — |
 
 Reproduce:
 
 ```sh
-docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-1
-python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test exposure-load
+docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-2
+python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test 2 exposure-load
+python tests/service/measure_publish.py http://127.0.0.1:18080
 ```
 
 ## Export and import
