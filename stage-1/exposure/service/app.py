@@ -32,7 +32,7 @@ from .tokens import Tokens, role_of
 
 CHECKPOINT_EVERY = 1000    # journal lines between checkpoints (a full replay of the largest
                            # quarter, ~9,000 lines, takes about 2.5 s)
-BEARER = "Bearer "
+BEARER = "bearer "          # the scheme is case-insensitive (RFC 9110 §11.1)
 
 
 @dataclass
@@ -126,7 +126,8 @@ class Service:
 
     def _caller(self, request: Request) -> str:
         header = request.headers.get("authorization")
-        token = header[len(BEARER):] if header and header.startswith(BEARER) else None
+        scheme_ok = header is not None and header[:len(BEARER)].lower() == BEARER
+        token = header[len(BEARER):] if scheme_ok else None
         caller = self.state.tokens.caller(token)
         if caller is None:
             raise ApiError(401, "unauthenticated", "a known bearer token is required")

@@ -109,7 +109,7 @@ held and ever held, completed responses and the highest accepted day.
   `422 validation_failed`.
 - Path ids are percent-decoded. A path id that does not match the id pattern is simply unknown
   (`404`).
-- The `Authorization` scheme must be exactly `Bearer `. Anything else counts as a missing
-  token (`401`).
+- The `Authorization` scheme `Bearer` is matched case-insensitively (`bearer x` works).
+  Any other scheme counts as a missing token (`401`).
 - `POST /tokens` checks `stale_time`, then the team (`404`), then `token_taken` (`409`).
 - Before the first reset the service has no callers: every API request is `401`.

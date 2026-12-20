@@ -2,6 +2,8 @@
 import pytest
 from conftest import FEED, OPS, SCANNER, code
 
+from exposure.service.app import Request
+
 RELEASE = {"package": "libz", "version": "1.0.0", "day": 0}
 
 
@@ -13,6 +15,18 @@ def test_unknown_route_and_wrong_method(client):
     assert code(client.call("GET", "/nothing", token=OPS)) == (404, "not_found")
     assert code(client.call("GET", "/releases", token=FEED)) == (405, "method_not_allowed")
     assert code(client.call("GET", "/deployments/d1/scans/", token=OPS)) == (404, "not_found")
+
+
+def summary_with(client, authorization):
+    return client.service.handle(Request("GET", "/summary", {},
+                                         {"authorization": authorization})).status
+
+
+def test_the_bearer_scheme_is_case_insensitive(client):
+    for scheme in ("Bearer", "bearer", "BEARER", "BeArEr"):
+        assert summary_with(client, f"{scheme} {OPS}") == 200
+    for other in (f"Basic {OPS}", OPS, f"Bearer{OPS}", f"Bearer  {OPS}"):
+        assert summary_with(client, other) == 401
 
 
 def test_missing_or_unknown_token_is_401(client):
