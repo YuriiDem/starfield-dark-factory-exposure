@@ -87,11 +87,13 @@ Every response from step 6 on is recorded under (caller, key). Callers are `feed
 
 - `base.json`: the state document of the last reset or import.
 - `journal.log`: one JSON line per completed POST since then, with the request and its response.
-- `checkpoint.json`: the fleet and tokens as of a journal line, written every 1,000 lines.
+- `checkpoint.json`: the fleet and tokens as of a journal line, written every 4,000 lines.
 
 No response is sent before its journal line has been `fsync`ed. Concurrent requests share one
-`fsync` (group commit). In the container a forked child writes the checkpoint from a
-copy-on-write snapshot, so the service holds its lock only for the fork, 2–4 ms measured.
+`fsync` (group commit). In the container a forked child (at nice 10) writes the checkpoint
+from a copy-on-write snapshot, so the service holds its lock only for the fork, 2–7 ms
+measured. The child writes in 1 MB pieces, each fsynced, with short pauses, so the journal's
+own `fsync` never queues behind more than one piece.
 Without fork it uses a background thread. On start the service loads the base and the
 checkpoint, replays the journal lines after the checkpoint through the same domain calls,
 and drops a torn last line. That line was never answered.
@@ -109,13 +111,15 @@ on the host, going through Docker Desktop's port proxy.
 
 | What | Measured | Limit |
 |---|---|---|
-| Largest stage-3 quarters, played and then audited including reads of the past, client in a container on the Docker network: standard seed 703 (23,579 requests), shared seed 703 (24,313), staggered seed 702 | slowest per kind: plans 314 / 369 / 532 ms, scans 235 / 486 / 48 ms; every other kind ≤ 137 ms. The plan tail is the planner, which Builder B is speeding up. | 1 s per request |
-| Before the `gc.freeze` policy (`exposure/service/memory.py`), the same kind of quarter: a full collection over the ~2.1 million objects of 180 days of history | 530–575 ms pause in-process; a 0.908 s plan in the container | — |
-| After it, in-process | worst collection 76 ms | — |
-| Copy-on-write cost of the checkpoint fork on a 357 MB process | fork 6.8 ms; scans with the child alive average 6.3 ms, max 12 ms (6.6 ms before) | — |
-| 1,000 requests in batches of 50 released together on that state (exposure pages of 500, summary, deployment, half of those reads with `as_of`; scans, releases) | p50 0.153 s, p99 0.314 s, max 0.359 s | 1 s per request |
-| `docker kill -s KILL`, then `docker start`, with 12,961 journal lines and 180 days of history | healthy after 4.8 s, export unchanged | 60 s, every sent response stays true |
-| Stage 2 figures on this code (from the stage-2 folder): 50 concurrent publishes max 0.459 s; checkpoint fork 2–4 ms; `fsync` 2.3 ms | — | — |
+| Largest stage-3 quarters, played and then audited including reads of the past, client in a container on the Docker network. Quarters: standard 703, shared 703, staggered 702, staggered 704, about 24,000 requests each. | Every request under 1 s. Slowest per kind: plans 108–221 ms, scans 160–413 ms, releases up to 708 ms (once, right after a reset), everything else ≤ 165 ms. The slow writes are disk waits: the slow-request log shows lock wait 0 and work 1 ms. | 1 s per request |
+| Plans after each of those quarters, slots 100 / 300 / 1000 | 0.086–0.122 s / 0.091–0.139 s / 0.181–0.294 s | 1 s per request |
+| 50 simultaneous `as_of` reads after each quarter: pages of 500 for days 0–49 and for days spread over the quarter, summaries, deployments | max 0.23–0.36 s, 0.27–0.36 s, 0.12–0.15 s, 0.12–0.15 s | 1 s per request |
+| `docker kill -s KILL` at day 90 of a largest shared quarter, then `docker start` | healthy after 4.7 s, export unchanged, 7,317 completed responses kept, the last request replays identically. The quarter then finished and passed its audit. | 60 s, every sent response stays true |
+| Export / import of that state (30.9 MB) | 2.1 s / 5.5 s | 10 s |
+| Before the fixes in this folder: checkpoints written in one go every 1,000 lines | journal `fsync` up to 510 ms while a 30 MB checkpoint was fsynced, and two of four largest quarters had a scan over 1 s. A full GC over ~2.1 million objects took 530–575 ms. | — |
+
+Requests slower than 0.25 s are logged on stderr with their lock wait, work and disk time
+(`docker logs <container>`).
 
 Reproduce:
 

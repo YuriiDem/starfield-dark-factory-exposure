@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field
 from urllib.parse import unquote
@@ -31,6 +32,7 @@ from .retries import Record, Retries, body_digest
 from .state import State, canonical, seal
 from .tokens import Tokens, role_of
 
+SLOW_REQUEST = 0.25        # seconds; slower answers are logged with where the time went
 CHECKPOINT_EVERY = 4000    # journal lines between checkpoints: each one writes 15-30 MB at
                            # full volume, and a restart replays at most this many lines
 BEARER = "bearer "          # the scheme is case-insensitive (RFC 9110 §11.1)
@@ -122,9 +124,17 @@ class Service:
             if segments[0] in ("health", "_test"):
                 return self._outside_api(request, segments)
             endpoint, ids = route(request.method, segments)
+            started = time.monotonic()
             with self.lock:
+                locked = time.monotonic()
                 response, seq = self._serve(endpoint, ids, request)
+            served = time.monotonic()
             self.journal.sync(seq)
+            done = time.monotonic()
+            if done - started > SLOW_REQUEST:
+                print(f"slow {request.method} {request.path}: {done - started:.3f} s (lock wait "
+                      f"{locked - started:.3f}, work {served - locked:.3f}, disk "
+                      f"{done - served:.3f})", file=sys.stderr, flush=True)
             return response
         except ApiError as refusal:
             return Response(refusal.status, refusal.body())
