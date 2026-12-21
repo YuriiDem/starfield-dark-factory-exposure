@@ -105,6 +105,8 @@ class _Plan:
         self.taken: set[SlotKey] = set()
         self._requirements: dict[str, dict] = {}            # deployment -> _required_by
         self._newer: dict[tuple[str, Package], range] = {}  # memo of `newer`
+        self._kinds: dict[tuple[Package, int], tuple] = {}   # memo of `kind`
+        self._chosen_requires: dict[str, dict] = {}         # deployment -> required -> upgrades
 
     def slot(self, deployment_id: str, package: Package, position: int) -> SlotKey:
         """The slot an upgrade takes."""
@@ -130,6 +132,23 @@ class _Plan:
                 index.newer_than(package[0], deployment.packages[package]), len(index.keys))
         return found
 
+    def kind(self, deployment_id: str, package: Package, position: int) -> tuple:
+        """What a search can tell of moving to this target: what its release requires, which
+        of the ranges any release requires the package in contain it, and whether its slot
+        is taken. Two targets of the same kind lead to the same search, so once one fails
+        the other need not be tried."""
+        key = (package, position)
+        found = self._kinds.get(key)
+        if found is None:
+            version = self.catalog.index(package).versions[position]
+            requires = tuple((r["package"], r["range"]["introduced"], r["range"]["fixed"])
+                             for r in self.catalog.requires(package, version))
+            inside_ranges = tuple(
+                graph.holds(package[0], version, {"introduced": low, "fixed": high})
+                for low, high in self.catalog.ranges_on(package))
+            found = self._kinds[key] = (package, requires, inside_ranges)
+        return found, self.slot(deployment_id, package, position) in self.taken
+
     def full(self) -> bool:
         """Whether every slot is taken."""
         return len(self.taken) >= self.slots
@@ -141,20 +160,33 @@ class _Plan:
     def broken(self, deployment: Deployment, moves: Moves) -> tuple | None:
         """The first requirement (by requiring, then required package) of or on a moved
         package that breaks once the deployment's upgrades and `moves` are carried out, as
-        (holder, required, range), or None. Only requirements of moved packages and those on
-        them are looked at, as rule 3 says (and the simulator's `World.broken` checks)."""
-        mine = {**self.chosen.get(deployment.deployment_id, {}), **moves}
-        versions = {p: self.catalog.index(p).versions[at] for p, at in mine.items()}
+        (holder, required, range), or None (rule 3, as the simulator's `World.broken`
+        checks). The deployment's upgrades already in the plan were checked when they were
+        added, so only requirements of the packages in `moves` and those on them can break:
+        from what runs, or from an upgrade in the plan."""
+        deployment_id = deployment.deployment_id
+        chosen = self.chosen.get(deployment_id, {})
         running = deployment.packages
+
+        def version_of(package: Package) -> str | None:
+            if package in moves:
+                return self.catalog.index(package).versions[moves[package]]
+            if package in chosen:
+                return self.catalog.index(package).versions[chosen[package]]
+            return running.get(package)
+
         found = []
-        for package in mine:
-            for wanted in self.catalog.requires(package, versions[package]):
+        for package in moves:
+            version = version_of(package)
+            for wanted in self.catalog.requires(package, version):
                 required = (package[0], wanted["package"])
-                there = versions.get(required, running.get(required))
-                if not graph.holds(package[0], there, wanted["range"]):
+                if not graph.holds(package[0], version_of(required), wanted["range"]):
                     found.append((package, required, wanted["range"]))
             for holder, wanted in self._required_by(deployment).get(package, ()):
-                if holder not in mine and                         not graph.holds(package[0], versions[package], wanted):
+                if holder not in moves and holder not in chosen                         and not graph.holds(package[0], version, wanted):
+                    found.append((holder, package, wanted))
+            for holder, wanted in self._chosen_requires.get(deployment_id, {}).get(package, ()):
+                if holder not in moves and not graph.holds(package[0], version, wanted):
                     found.append((holder, package, wanted))
         return min(found, key=lambda f: (f[0], f[1])) if found else None
 
@@ -180,6 +212,12 @@ class _Plan:
         """Add `moves` (the caller checked `allows`)."""
         self.taken |= self.new_slots(deployment.deployment_id, moves)
         self.chosen.setdefault(deployment.deployment_id, {}).update(moves)
+        on = self._chosen_requires.setdefault(deployment.deployment_id, {})
+        for package, position in moves.items():
+            version = self.catalog.index(package).versions[position]
+            for wanted in self.catalog.requires(package, version):
+                on.setdefault((package[0], wanted["package"]), []).append(
+                    (package, wanted["range"]))
 
 
 def _newer(plan: _Plan, deployment: Deployment, package: Package) -> range:
@@ -232,7 +270,12 @@ def _mend(plan: _Plan, deployment: Deployment, start: Moves,  # pylint: disable=
         options += [(holder, at) for at in _newer(plan, deployment, holder) if holder not in moves]
         if rank is not None:
             options.sort(key=lambda o: (-rank(*o), o))
+        tried = set()
         for package, at in options:
+            kind = plan.kind(deployment.deployment_id, package, at)
+            if kind in tried:
+                continue                        # an equivalent target already failed here
+            tried.add(kind)
             found = search({**moves, package: at})
             if found is not None:
                 return found
@@ -320,7 +363,14 @@ def _close_what_remains(plan: _Plan, deployment: Deployment, held: dict[str, Exp
                 continue
             spans = plan.catalog.index(package).spans
             everywhere = _common([spans.get(a, []) for a in sorted(exposures)])
+            tried = set()
             for at in reversed(_outside(_newer(plan, deployment, package), everywhere)):
+                kind = plan.kind(deployment.deployment_id, package, at) + (
+                    tuple(sorted(a for a in exposures if not any(
+                        low <= at < high for low, high in spans.get(a, ())))),)
+                if kind in tried:
+                    continue                        # an equivalent target already failed
+                tried.add(kind)
                 moves = _mend(plan, deployment, {package: at}, budget, failed=failed)
                 if moves is not None:
                     plan.add(deployment, moves)

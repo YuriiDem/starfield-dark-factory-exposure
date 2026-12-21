@@ -54,6 +54,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.planner = plan_upgrades                 # tools swap in a reference policy
         self.history_floor = 0                       # no reads of the past before this day
         self.ended: dict[int, FrozenTotals] = {}     # day -> summary totals at its end
+        self._open_at_end: dict[int, list] = {}      # day -> open pairs at its end, sorted
         self._highest = 0
         self._team_ids = set(team_ids)
         self._team_deployments: dict[str, list[str]] = {t: [] for t in team_ids}
@@ -94,6 +95,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         request's change, once nothing can refuse it."""
         if day > self._highest:
             self.ended[self._highest] = self.exposures.ledger.frozen()
+            self._open_at_end[self._highest] = list(self.exposures.ordered())
             self._highest = day
 
     def check_day(self, day: int) -> None:
@@ -295,8 +297,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         past = self._past(as_of)
         if past is None:
             return {"day": self._highest, **self.exposures.ledger.totals(self._highest)}
-        days = sorted(d for d in self.ended if d <= past)    # the day whose end holds
-        return {"day": past, **self.ended[days[-1]].totals(past)}
+        return {"day": past, **self.ended[self._ended_by(past)].totals(past)}
 
     def list_exposures(self, team_id: str | None = None, deployment_id: str | None = None,  # pylint: disable=too-many-arguments
                        ecosystem: str | None = None, limit: int = 100,
@@ -355,13 +356,30 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             pairs = ((d, a) for d in ids[start:] for a in self.exposures.ever_of(d)
                      if after is None or (d, a) > after)
         else:
-            order = self.exposures.ever_ordered()
+            order = self._open_pairs_at(day)
             start = 0 if after is None else bisect.bisect_right(order, after)
             pairs = itertools.islice(order, start, None)
         for pair in pairs:
             exposure = self.exposures.open_at(pair, day)
             if exposure is not None and (ecosystem is None or exposure.ecosystem == ecosystem):
                 yield self._exposure_row(exposure, day)
+
+    def _ended_by(self, day: int) -> int:
+        """The day whose end the fleet still stood at on `day` (the latest day the highest
+        day moved on from, not after `day`)."""
+        days = sorted(self.ended)
+        return days[bisect.bisect_right(days, day) - 1]
+
+    def _open_pairs_at(self, day: int) -> list:
+        """The pairs open at the end of `day`, sorted: kept when the highest day moved on
+        (or, after an import, worked out once from every pair that ever had an exposure)."""
+        ended = self._ended_by(day)
+        found = self._open_at_end.get(ended)
+        if found is None:
+            found = self._open_at_end[ended] = [
+                pair for pair in self.exposures.ever_ordered()
+                if self.exposures.open_at(pair, ended) is not None]
+        return found
 
     def _pairs_of(self, deployment_ids: list[str],
                   after: tuple[str, str] | None) -> Iterator[tuple[str, str]]:

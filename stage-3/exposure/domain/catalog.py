@@ -77,12 +77,17 @@ class Catalog:
         self._indexes: dict[Package, PackageIndex] = {}
         self._covering: dict[Package, dict[tuple, frozenset[str]]] = {}   # memo
         self._requires: dict[tuple[Package, str], list[dict]] = {}        # memo by text
+        self._ranges_on: dict[Package, set[tuple]] = {}   # required -> (introduced, fixed)
 
     # ---- releases and yanks -----------------------------------------------------------
 
     def release_of(self, package: Package, version: str) -> Release | None:
         """The release that is the same version as `version`, if any."""
         return self.releases.get(package, {}).get(order_key(package[0], version))
+
+    def ranges_on(self, package: Package) -> list[tuple]:
+        """Every range (introduced, fixed) any release requires `package` in, sorted."""
+        return sorted(self._ranges_on.get(package, ()), key=repr)
 
     def is_released(self, package: Package, version: str) -> bool:
         """Whether the same version of this package has been released."""
@@ -102,6 +107,9 @@ class Catalog:
                     requires: list[dict] | None = None) -> None:
         """Record a release (the caller checked it is new and `requires` valid)."""
         self._requires = {k: v for k, v in self._requires.items() if k[0] != package}
+        for wanted in requires or ():
+            self._ranges_on.setdefault((package[0], wanted["package"]), set()).add(
+                (wanted["range"]["introduced"], wanted["range"]["fixed"]))
         self.releases.setdefault(package, {})[order_key(package[0], version)] = Release(
             version, day, [{"package": r["package"], "range": dict(r["range"])}
                            for r in requires or ()])
