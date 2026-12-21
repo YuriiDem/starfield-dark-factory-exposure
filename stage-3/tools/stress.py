@@ -37,12 +37,18 @@ def empty_fleet(criticality=lambda i: 1 + i % 5) -> Fleet:
                         for i in range(DEPLOYMENTS)]})
 
 
-def spread() -> Fleet:
-    """100 packages x 30 releases; each deployment runs 30 packages at old releases."""
+def spread(requires: bool = False) -> Fleet:
+    """100 packages x 30 releases; each deployment runs 30 packages at old releases. With
+    `requires`, release 1.m of a package requires the package four below it (same
+    ecosystem) in [1.(m-6), 1.(m+2)): a newer release needs its requirement moved too, so
+    fixes come as bundles, chained through the packages a deployment runs."""
     fleet, packages = empty_fleet(), [(ECOSYSTEMS[i % 4], f"lib{i:03}") for i in range(100)]
-    for package in packages:
+    for i, package in enumerate(packages):
         for minor in range(30):
-            fleet.release(*package, f"1.{minor}.0", 0)
+            needs = [] if not requires or i < 4 else [
+                {"package": packages[i - 4][1],
+                 "range": {"introduced": f"1.{max(0, minor - 6)}.0", "fixed": f"1.{minor + 2}.0"}}]
+            fleet.release(*package, f"1.{minor}.0", 0, needs)
     for number in range(ADVISORIES):
         fixed = f"1.{29 - number % 3}.0"          # fixed only by the newest releases
         fleet.advise(f"ADV-{number:04}", *packages[number % 100],
@@ -88,9 +94,11 @@ def main() -> None:
     """Build the fleet, then time plans, publishes, reads and a state round trip."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--skew", nargs=2, type=int, metavar=("K", "N"))
+    parser.add_argument("--requires", action="store_true",
+                        help="spread with chained requirements: fixes need bundles")
     args = parser.parse_args()
     started = time.perf_counter()
-    fleet = skew(*args.skew) if args.skew else spread()
+    fleet = skew(*args.skew) if args.skew else spread(args.requires)
     print(f"{'build':38} {1000 * (time.perf_counter() - started):8.1f} ms")
     print(f"open exposures: {fleet.summary()['open_exposures']}")
     days = itertools.count(1)          # every call a later day

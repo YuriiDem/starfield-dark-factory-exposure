@@ -76,6 +76,7 @@ class Catalog:
         self._by_package: dict[Package, list[Advisory]] = {}
         self._indexes: dict[Package, PackageIndex] = {}
         self._covering: dict[Package, dict[tuple, frozenset[str]]] = {}   # memo
+        self._requires: dict[tuple[Package, str], list[dict]] = {}        # memo by text
 
     # ---- releases and yanks -----------------------------------------------------------
 
@@ -90,12 +91,17 @@ class Catalog:
     def requires(self, package: Package, version: str) -> list[dict]:
         """What the release that is the same version as `version` requires ([] when it is
         not released)."""
-        release = self.release_of(package, version)
-        return release.requires if release is not None else []
+        key = (package, version)
+        found = self._requires.get(key)
+        if found is None:
+            release = self.release_of(package, version)
+            found = self._requires[key] = release.requires if release is not None else []
+        return found
 
     def add_release(self, package: Package, version: str, day: int,
                     requires: list[dict] | None = None) -> None:
         """Record a release (the caller checked it is new and `requires` valid)."""
+        self._requires = {k: v for k, v in self._requires.items() if k[0] != package}
         self.releases.setdefault(package, {})[order_key(package[0], version)] = Release(
             version, day, [{"package": r["package"], "range": dict(r["range"])}
                            for r in requires or ()])

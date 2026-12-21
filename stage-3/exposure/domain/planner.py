@@ -97,6 +97,7 @@ class _Plan:
         self.catalog, self.slots = catalog, slots
         self.chosen: dict[str, Moves] = {}
         self.taken: set[SlotKey] = set()
+        self._requirements: dict[str, dict] = {}            # deployment -> _required_by
 
     def slot(self, deployment_id: str, package: Package, position: int) -> SlotKey:
         """The slot an upgrade takes."""
@@ -121,13 +122,36 @@ class _Plan:
         return package in self.chosen.get(deployment_id, {})
 
     def broken(self, deployment: Deployment, moves: Moves) -> tuple | None:
-        """The first requirement of or on a moved package that breaks once the deployment's
-        upgrades and `moves` are carried out, as (holder, required, range), or None."""
+        """The first requirement (by requiring, then required package) of or on a moved
+        package that breaks once the deployment's upgrades and `moves` are carried out, as
+        (holder, required, range), or None: `graph.broken`, looking only at requirements of
+        moved packages and at those on them."""
         mine = {**self.chosen.get(deployment.deployment_id, {}), **moves}
-        running = dict(deployment.packages)
-        for package, position in mine.items():
-            running[package] = self.catalog.index(package).versions[position]
-        return graph.broken(running, set(mine), self.catalog.requires)
+        versions = {p: self.catalog.index(p).versions[at] for p, at in mine.items()}
+        running = deployment.packages
+        found = []
+        for package in mine:
+            for wanted in self.catalog.requires(package, versions[package]):
+                required = (package[0], wanted["package"])
+                there = versions.get(required, running.get(required))
+                if not graph.holds(package[0], there, wanted["range"]):
+                    found.append((package, required, wanted["range"]))
+            for holder, wanted in self._required_by(deployment).get(package, ()):
+                if holder not in mine and                         not graph.holds(package[0], versions[package], wanted):
+                    found.append((holder, package, wanted))
+        return min(found, key=lambda f: (f[0], f[1])) if found else None
+
+    def _required_by(self, deployment: Deployment) -> dict:
+        """package -> [(running package that requires it, range)], from what runs now."""
+        found = self._requirements.get(deployment.deployment_id)
+        if found is None:
+            found = {}
+            for holder in sorted(deployment.packages):
+                for wanted in self.catalog.requires(holder, deployment.packages[holder]):
+                    found.setdefault((holder[0], wanted["package"]), []).append(
+                        (holder, wanted["range"]))
+            self._requirements[deployment.deployment_id] = found
+        return found
 
     def allows(self, deployment: Deployment, moves: Moves) -> bool:
         """Whether rule 3 lets `moves` join the plan: new packages only, within the slots,
