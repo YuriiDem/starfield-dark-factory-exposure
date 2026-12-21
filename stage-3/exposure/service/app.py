@@ -23,7 +23,7 @@ from urllib.parse import unquote
 
 from ..domain.errors import DomainError
 from ..domain.fleet import Fleet
-from . import dashboard, validation
+from . import dashboard, memory, validation
 from .endpoints import BY_NAME, Endpoint, find_ids, route
 from .errors import ApiError, invalid, not_found
 from .journal import Journal
@@ -88,6 +88,7 @@ class Service:
         self.assets = dashboard.load_assets()
         self.journal = Journal(folder)
         self.state = self._load()
+        memory.settle()
 
     # ---- start: rebuild the state from disk ---------------------------------------------
 
@@ -167,6 +168,8 @@ class Service:
                                                    response.body))
         if seq % CHECKPOINT_EVERY == 0:
             self._checkpoint(seq)
+        if seq % memory.SETTLE_EVERY == 0:
+            memory.settle()
         return response, seq
 
     def _checkpoint(self, seq: int) -> None:
@@ -214,6 +217,7 @@ class Service:
         with self.lock:
             self.journal.rebase([canonical(state.to_document())])
             self.state = state
+        memory.start_over()
         return Response(204)
 
     def _export(self, _request: Request) -> Response:
@@ -233,4 +237,5 @@ class Service:
             self.journal.rebase([json.dumps(document, separators=(",", ":"),
                                             ensure_ascii=False).encode("utf-8")])
             self.state = state
+        memory.start_over()
         return Response(204)
