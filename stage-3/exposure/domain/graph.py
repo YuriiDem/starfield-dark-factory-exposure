@@ -12,7 +12,18 @@ Requires = Callable[[Package, str], list[dict]]  # what the release of (package,
 
 def holds(ecosystem: str, version: str | None, wanted: dict) -> bool:
     """Whether a requirement's range `wanted` holds for `version` (None: not running)."""
-    return version is not None and inside(ecosystem, version, [wanted])
+    if version is None:
+        return False
+    key = (ecosystem, version, wanted["introduced"], wanted["fixed"])
+    found = _HOLDS.get(key)
+    if found is None:
+        if len(_HOLDS) > 1 << 18:
+            _HOLDS.clear()
+        found = _HOLDS[key] = inside(ecosystem, version, [wanted])
+    return found
+
+
+_HOLDS: dict[tuple, bool] = {}          # memo: versions and ranges are immutable values
 
 
 def edges(running: dict[Package, str], requires: Requires) -> dict[Package, list[Package]]:
@@ -37,17 +48,3 @@ def via(running: dict[Package, str], requires: Requires) -> dict[Package, list[s
                 reached[key].add(top[1])
                 stack.extend(graph[key])
     return {key: sorted(names) for key, names in reached.items()}
-
-
-def broken(running: dict[Package, str], moved: set[Package],
-           requires: Requires) -> tuple[Package, Package, dict] | None:
-    """The first requirement on or of a package in `moved` that does not hold when the
-    deployment runs `running`, as (requiring package, required package, range), in package
-    order; None when all hold (stage-3 spec, rule 3)."""
-    for key in sorted(running):
-        for wanted in requires(key, running[key]):
-            dep = (key[0], wanted["package"])
-            if (key in moved or dep in moved) and \
-                    not holds(key[0], running.get(dep), wanted["range"]):
-                return key, dep, wanted["range"]
-    return None
