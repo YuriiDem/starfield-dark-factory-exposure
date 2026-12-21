@@ -19,11 +19,17 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 
 BASE, JOURNAL, CHECKPOINT = "base.json", "journal.log", "checkpoint.json"
 # The pure-Python encoder: `iterencode` lets other threads run while it works, where the C
 # encoder would hold the interpreter for the whole document (hundreds of ms at full volume).
 BACKGROUND_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+# A checkpoint (15-30 MB with a quarter of history) is written in pieces, each flushed to
+# disk before the next, so a journal fsync never queues behind more than one piece. Written
+# in one go, it held journal fsyncs, and with them every answer to a change, for up to 0.5 s.
+PACED_PIECE = 1 << 20
+PACED_PAUSE = 0.005        # seconds between pieces
 
 
 def _sync_folder(folder: str) -> None:
@@ -39,13 +45,28 @@ def _sync_folder(folder: str) -> None:
         os.close(handle)
 
 
-def write_atomically(folder: str, name: str, chunks, temporary_suffix: str = ".tmp") -> None:
-    """Replace `folder/name` with `chunks`, so a crash leaves the old file or the new one."""
+def _write_paced(out, chunks) -> None:
+    data = b"".join(chunks)
+    for start in range(0, len(data), PACED_PIECE):
+        out.write(data[start:start + PACED_PIECE])
+        out.flush()
+        os.fsync(out.fileno())
+        time.sleep(PACED_PAUSE)
+
+
+def write_atomically(folder: str, name: str, chunks, temporary_suffix: str = ".tmp",  # pylint: disable=too-many-arguments
+                     paced: bool = False) -> None:
+    """Replace `folder/name` with `chunks`, so a crash leaves the old file or the new one.
+    `paced` writes in flushed pieces with short pauses, for files written in the
+    background."""
     path = os.path.join(folder, name)
     temporary = path + temporary_suffix
     with open(temporary, "wb") as out:
-        for chunk in chunks:
-            out.write(chunk)
+        if paced:
+            _write_paced(out, chunks)
+        else:
+            for chunk in chunks:
+                out.write(chunk)
         out.flush()
         os.fsync(out.fileno())
     os.replace(temporary, path)
@@ -167,12 +188,13 @@ class Journal:
         if pid == 0:                                      # the child: write and leave
             code = 1
             try:
+                os.nice(10)                               # the answering process comes first
                 payload = json.dumps(make_state(), separators=(",", ":"),
                                      ensure_ascii=False).encode("utf-8")
                 os.fsync(self._file.fileno())             # line `seq` is on disk first
                 write_atomically(self.folder, CHECKPOINT,
                                  self._checkpoint_chunks(generation, seq, payload),
-                                 temporary_suffix=f".{os.getpid()}.tmp")
+                                 temporary_suffix=f".{os.getpid()}.tmp", paced=True)
                 code = 0
             finally:
                 os._exit(code)                            # pylint: disable=protected-access
@@ -189,4 +211,4 @@ class Journal:
                 return
             self.sync(seq)
             write_atomically(self.folder, CHECKPOINT,
-                             self._checkpoint_chunks(generation, seq, payload))
+                             self._checkpoint_chunks(generation, seq, payload), paced=True)
