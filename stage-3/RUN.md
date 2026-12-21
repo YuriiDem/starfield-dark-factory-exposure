@@ -96,6 +96,11 @@ Without fork it uses a background thread. On start the service loads the base an
 checkpoint, replays the journal lines after the checkpoint through the same domain calls,
 and drops a torn last line. That line was never answered.
 
+The state lives until the next reset, so the service keeps it away from Python's cycle
+collector (`exposure/service/memory.py`). `gc.freeze()` runs after start-up and every 100
+journal lines, and a reset or import collects once and freezes again. Without this, a full
+collection over 180 days of history paused every request for about half a second.
+
 ## Measured limits (spec §2)
 
 Measured against the image run with `--cpus=2 --memory=3g`, on a Windows 11 / Docker Desktop
@@ -104,7 +109,10 @@ on the host, going through Docker Desktop's port proxy.
 
 | What | Measured | Limit |
 |---|---|---|
-| Largest stage-3 quarter (`world_3.make_quarter(11, **world_3.largest())`, profile standard: 300 deployments, 20 teams, 100 packages with requirements, 600 advisories, 180 days), played and then audited including reads of the past; 23,963 requests, one at a time (`measure_load.py … 3`) | audit passes; whole run 227 s; slowest response 0.908 s on one run and 0.468 s on another. The slow requests are all `POST /plans` (306–468 ms over HTTP), which is the planner's cost (reported to Builder B). | 1 s per request |
+| Largest stage-3 quarters, played and then audited including reads of the past, client in a container on the Docker network: standard seed 703 (23,579 requests), shared seed 703 (24,313), staggered seed 702 | slowest per kind: plans 314 / 369 / 532 ms, scans 235 / 486 / 48 ms; every other kind ≤ 137 ms. The plan tail is the planner, which Builder B is speeding up. | 1 s per request |
+| Before the `gc.freeze` policy (`exposure/service/memory.py`), the same kind of quarter: a full collection over the ~2.1 million objects of 180 days of history | 530–575 ms pause in-process; a 0.908 s plan in the container | — |
+| After it, in-process | worst collection 76 ms | — |
+| Copy-on-write cost of the checkpoint fork on a 357 MB process | fork 6.8 ms; scans with the child alive average 6.3 ms, max 12 ms (6.6 ms before) | — |
 | 1,000 requests in batches of 50 released together on that state (exposure pages of 500, summary, deployment, half of those reads with `as_of`; scans, releases) | p50 0.153 s, p99 0.314 s, max 0.359 s | 1 s per request |
 | `docker kill -s KILL`, then `docker start`, with 12,961 journal lines and 180 days of history | healthy after 4.8 s, export unchanged | 60 s, every sent response stays true |
 | Stage 2 figures on this code (from the stage-2 folder): 50 concurrent publishes max 0.459 s; checkpoint fork 2–4 ms; `fsync` 2.3 ms | — | — |
