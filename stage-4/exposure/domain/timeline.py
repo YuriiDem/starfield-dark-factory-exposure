@@ -82,6 +82,37 @@ class Timeline:
             _note(record, day, version, via)
 
 
+    def state(self) -> dict:
+        """The timeline as stored in the state document (what it derives from is stored
+        too; storing it spares replaying every deployment on load)."""
+        return {"records": [r.state() for r in self.records], "last": list(self.last)}
+
+    @classmethod
+    def from_state(cls, deployment: Deployment, state: dict, requires: Requires) -> "Timeline":
+        """The timeline `state` described, for `deployment` as loaded. ValueError for a
+        malformed one."""
+        if not isinstance(state, dict) or set(state) != {"records", "last"} or \
+                not isinstance(state["records"], list) or not isinstance(state["last"], list) \
+                or len(state["last"]) != 2:
+            raise ValueError("not a timeline")
+        timeline = cls(deployment.deployment_id)
+        timeline.records = [Exposure(**{**row, "via": list(row["via"]),
+                                        "history": [list(h) for h in row["history"]]})
+                            for row in state["records"]]
+        for record in timeline.records:
+            if record.deployment_id != deployment.deployment_id or not record.history:
+                raise ValueError("a timeline record of another deployment")
+            if record.closed_day is None:
+                if record.advisory_id in timeline.held:
+                    raise ValueError("two open records of one advisory")
+                timeline.held[record.advisory_id] = record
+        timeline.last = tuple(state["last"])
+        if deployment.scans:
+            timeline.running = deployment.packages
+            timeline.via = graph.via(deployment.packages, requires)
+        return timeline
+
+
 def _note(record: Exposure, day: int, version: str, via: list[str]) -> None:
     """The version and via an exposure has at the end of `day`, as of the latest moment."""
     change = [day, version, via]
@@ -112,3 +143,53 @@ def rebuild(deployment: Deployment, catalog: Catalog, requires: Requires,
         via = None if packages is None else deployment.via_of((day, seq), packages, requires)
         timeline.apply((day, seq), catalog, requires, packages, advisory_id, via)
     return timeline
+
+
+def open_at_end(deployment: Deployment, catalog: Catalog, current: Timeline | None,
+                day: int, cutoff: int) -> dict[str, int]:
+    """advisory id -> opened day of the deployment's exposures open at the end of `day`, as
+    known before request `cutoff`: what `rebuild` without the scans from `cutoff` on would
+    give for that day, without versions or top-level packages (a summary needs neither).
+
+    Only those scans differ from `current`, and they are late scans, dated at most 14 days
+    back: every other request from `cutoff` on is dated after `day`. So up to the end of the
+    day before the earliest of them, `current` says what was open; only the days from there
+    to `day` are replayed."""
+    left_out = [scan_day for scan_day, seq, _ in deployment.scans
+                if seq >= cutoff and scan_day <= day]
+    start = min(left_out)
+    held = {r.advisory_id: r.opened_day for r in (current.records if current else ())
+            if r.open_at(start - 1)}
+    running: dict[Package, str] | None = None
+    moments: list[tuple[int, int, dict | None, str | None]] = []
+    for scan_day, seq, packages in deployment.scans:
+        if seq >= cutoff:
+            continue
+        if scan_day < start:
+            running = packages              # the latest before `start` (scans are in order)
+        elif scan_day <= day:
+            moments.append((scan_day, seq, packages, None))
+    for key in sorted(deployment.ever_ran):
+        for advisory in catalog.advisories_of(key):
+            moments += [(d, s, None, advisory.advisory_id)
+                        for d, s, _, _ in advisory.revisions if start <= d <= day]
+            if advisory.withdrawn is not None and start <= advisory.withdrawn[0] <= day:
+                moments.append((*advisory.withdrawn, None, advisory.advisory_id))
+    for moment_day, seq, packages, advisory_id in sorted(moments, key=lambda m: m[:2]):
+        if packages is not None:
+            before, running = running or {}, packages
+            moved = {k for k in set(running) | set(before) if running.get(k) != before.get(k)}
+            check = {a.advisory_id for k in moved for a in catalog.advisories_of(k)}
+        elif running is None:
+            continue
+        else:
+            check = {advisory_id}
+        for changed in check:
+            advisory = catalog.advisories[changed]
+            version = running.get(advisory.key)
+            then = None if version is None else advisory.covers_at((moment_day, seq), version)
+            if then is None or not then[0]:
+                held.pop(changed, None)
+            else:
+                held.setdefault(changed, moment_day)
+    return held

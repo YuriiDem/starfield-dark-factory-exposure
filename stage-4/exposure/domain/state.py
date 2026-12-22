@@ -4,8 +4,9 @@ fleet's sections.
 
 This stage's document (version 4) holds the facts: deployments with their settings and their
 scans by moment, releases, yanks, advisories with their revisions, withdrawal and exploit
-flag, acceptances, changes, freezes, plans, and the sequence numbers. Exposures are not
-stored: `Fleet.restored` works them out again from the facts.
+flag, acceptances, changes, freezes, plans, and the sequence numbers. It also holds each
+deployment's timeline (its exposures), which derives from the facts: storing it spares a
+load from replaying every deployment.
 
 `load` also reads a stage-3 service's document (version 3). It was never amended or
 withdrawn and has no acceptances; its scans and publications get sequence numbers in day
@@ -23,7 +24,7 @@ from .versions import ECOSYSTEMS, is_range, is_version
 SECTIONS_3 = ("highest_day", "teams", "deployments", "releases", "advisories", "exposures",
               "scans", "changes", "plans", "yanks", "freezes", "history")
 SECTIONS = ("highest_day", "teams", "deployments", "releases", "yanks", "advisories",
-            "acceptances", "changes", "freezes", "plans", "sequence")
+            "acceptances", "changes", "freezes", "plans", "sequence", "timelines")
 
 
 def dump(fleet) -> dict:
@@ -50,6 +51,7 @@ def dump(fleet) -> dict:
         "sequence": {"seq": fleet.seq, "jumps": [list(j) for j in fleet.jumps],
                      "history_floor": fleet.history_floor, "scan_floor": fleet.scan_floor,
                      "known_floor": fleet.known_floor},
+        "timelines": {d: t.state() for d, t in sorted(fleet.timelines.items())},
     }
 
 
@@ -71,7 +73,7 @@ def load(cls, document: Any, version: int = 4):
         elif version != 4:
             raise ValueError(f"no state document version {version!r}")
         fleet = _load(cls, document)
-        fleet.restored()
+        fleet.restored(document["timelines"])
         return fleet
     except (KeyError, TypeError, AttributeError, IndexError) as error:
         raise ValueError(f"not a fleet state: {error!r}") from error
@@ -129,7 +131,8 @@ def _from_stage_3(document: Any) -> dict:  # pylint: disable=too-many-locals
             "advisories": advisories, "acceptances": [], "changes": document["changes"],
             "freezes": document["freezes"], "plans": document["plans"],
             "sequence": {"seq": seq, "jumps": [], "history_floor": history["floor"],
-                         "scan_floor": highest, "known_floor": highest}}
+                         "scan_floor": highest, "known_floor": highest},
+            "timelines": None}                  # worked out from the facts on load
 
 
 def _load(cls, document: Any):  # pylint: disable=too-many-locals,too-many-branches

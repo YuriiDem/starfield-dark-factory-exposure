@@ -42,6 +42,11 @@ class LateScanTest(unittest.TestCase):
         self.assertEqual(f.get_deployment("d1")["packages"][0]["version"], "1.1.0")
         self.assertEqual(rows(f, deployment_id="d1", as_of=7, known=19), [])
         self.assertEqual(rows(f, deployment_id="d1", as_of=7, known=20), [("d1", "A1", 6)])
+        for as_of, known, expected in ((7, 19, 1), (7, 20, 2), (10, 19, 1), (5, 19, 1)):
+            self.assertEqual(f.summary(as_of=as_of, known=known)["open_exposures"], expected,
+                             (as_of, known))
+        self.assertEqual(f.summary(as_of=7, known=19)["risk"], 1 * 50)
+        self.assertEqual(f.summary(as_of=7, known=20)["risk"], 1 * 50 + 3 * 50)
 
     def test_how_late_a_scan_may_be(self):
         f = libz_fleet()

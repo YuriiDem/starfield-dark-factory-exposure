@@ -1,5 +1,9 @@
 """What reads of past days keep between requests (stage 3 Reading the past, stage 4).
 
+Reads of now are kept per deployment and dropped for the deployments a request touches (a
+scan, a change, an acceptance, an advisory's change or flag for those running its package),
+and all of them when the highest day moves on.
+
 A day the highest day has moved past changes only through a late scan (its deployment, from
 the scan's day on) or an exploit flag found late (its advisory's exposures, from `since` on):
 every other request is dated at or after the highest day. So the rows and the summary totals
@@ -26,8 +30,9 @@ class ReadCache:  # pylint: disable=too-few-public-methods
     """Rows and totals of days read, and what drops them."""
 
     def __init__(self) -> None:
-        self.now_at = -1                    # the fleet's version the "now" entries are of
+        self.now_day = -1                   # the highest day the "now" entries are of
         self.now_rows: dict[str, list[dict]] = {}
+        self.now_totals: dict[str, Totals] = {}
         self.now_summary: dict | None = None
         self.exposed: dict[str, set[str]] | None = None      # advisory -> deployments ever
         self.past_rows: OrderedDict[tuple, dict[str, list[dict]]] = OrderedDict()
@@ -83,11 +88,18 @@ def totals_over(fleet, timeline: Timeline | None, deployment_id: str, start: int
             continue
         advisory = fleet.catalog.advisories[record.advisory_id]
         exploited_day = advisory.exploited_known(cutoff)
+        exploited_from = last if exploited_day is None else exploited_day
         accepted = (record.deployment_id, record.advisory_id) in fleet.acceptances
+        changes = [(d, s) for d, _, _, s in advisory.revisions[1:]]   # later severities
+        severity = advisory.severity_on(first)
+        position = sum(1 for d, _ in changes if d <= first)
+        due = fix_by(record.opened_day, severity)
         for day in range(first, last):
-            severity = advisory.severity_on(day)
-            due = fix_by(record.opened_day, severity)
-            exploited = exploited_day is not None and exploited_day <= day
+            while position < len(changes) and changes[position][0] <= day:
+                severity = changes[position][1]
+                due = fix_by(record.opened_day, severity)
+                position += 1
+            exploited = day >= exploited_from
             until = fleet.accepted_until(record.deployment_id, record.advisory_id, day,
                                          cutoff) if accepted else None
             overdue = day > due and until is None
@@ -100,6 +112,29 @@ def totals_over(fleet, timeline: Timeline | None, deployment_id: str, start: int
                              * (EXPLOITED_FACTOR if exploited else 1)
                              * (OVERDUE_FACTOR if overdue else 1))
     return {day: tuple(found) for day, found in counts.items()}
+
+
+def totals_of_open(fleet, deployment_id: str, held: dict[str, int], day: int,
+                   cutoff: int | None) -> Totals:
+    """A deployment's summary totals on `day` from its open exposures there (advisory id ->
+    opened day), as known before request `cutoff`."""
+    found = [0, 0, 0, 0]
+    criticality = fleet.deployments[deployment_id].criticality_on(day)
+    for advisory_id, opened_day in held.items():
+        advisory = fleet.catalog.advisories[advisory_id]
+        severity = advisory.severity_on(day)
+        due = fix_by(opened_day, severity)
+        exploited_day = advisory.exploited_known(cutoff)
+        exploited = exploited_day is not None and exploited_day <= day
+        until = fleet.accepted_until(deployment_id, advisory_id, day, cutoff)
+        overdue = day > due and until is None
+        found[0] += 1
+        found[1] += overdue
+        found[2] += exploited
+        if until is None:
+            found[3] += (criticality * severity * (EXPLOITED_FACTOR if exploited else 1)
+                         * (OVERDUE_FACTOR if overdue else 1))
+    return tuple(found)
 
 
 def add(totals: list[int], more: Totals, sign: int = 1) -> None:
