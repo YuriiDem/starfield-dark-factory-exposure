@@ -120,6 +120,19 @@ class ExposureBook:
         """The advisories a deployment ever had an exposure to, sorted (do not modify)."""
         return self._ever_by_deployment.get(deployment_id, [])
 
+    def open_pairs_at_ends(self, days: list[int]) -> dict[int, list[Pair]]:
+        """For each of `days` (sorted), the pairs open at its end, sorted: one pass over every
+        exposure ever, each added to the days its open interval covers."""
+        found: dict[int, list[Pair]] = {day: [] for day in days}
+        for pair in self.ever_ordered():
+            for exposure in self._ever[pair]:
+                first = bisect.bisect_left(days, exposure.opened_day)
+                end = len(days) if exposure.closed_day is None else \
+                    bisect.bisect_left(days, exposure.closed_day)
+                for day in days[first:end]:
+                    found[day].append(pair)
+        return found
+
     def open_at(self, pair: Pair, day: int) -> Exposure | None:
         """The pair's exposure open at the end of `day`, if any."""
         for exposure in reversed(self._ever.get(pair, ())):

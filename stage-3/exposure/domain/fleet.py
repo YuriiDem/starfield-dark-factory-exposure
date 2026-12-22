@@ -98,6 +98,14 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             self._open_at_end[self._highest] = list(self.exposures.ordered())
             self._highest = day
 
+    def prepare_reads(self) -> None:
+        """Work out, in one pass, the open pairs at the end of every past day that has none
+        kept (a fleet loaded from a state document has none), so that no read of the past
+        pays for it. Call once the fleet is loaded and replayed."""
+        missing = sorted(day for day in self.ended if day not in self._open_at_end)
+        if missing:
+            self._open_at_end.update(self.exposures.open_pairs_at_ends(missing))
+
     def check_day(self, day: int) -> None:
         """Raise 409 `stale_time` when `day` is below the highest accepted day."""
         if day < self._highest:
@@ -372,14 +380,11 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     def _open_pairs_at(self, day: int) -> list:
         """The pairs open at the end of `day`, sorted: kept when the highest day moved on
-        (or, after an import, worked out once from every pair that ever had an exposure)."""
+        (after a load or an import, worked out by `prepare_reads`)."""
         ended = self._ended_by(day)
-        found = self._open_at_end.get(ended)
-        if found is None:
-            found = self._open_at_end[ended] = [
-                pair for pair in self.exposures.ever_ordered()
-                if self.exposures.open_at(pair, ended) is not None]
-        return found
+        if ended not in self._open_at_end:
+            self.prepare_reads()
+        return self._open_at_end[ended]
 
     def _pairs_of(self, deployment_ids: list[str],
                   after: tuple[str, str] | None) -> Iterator[tuple[str, str]]:
