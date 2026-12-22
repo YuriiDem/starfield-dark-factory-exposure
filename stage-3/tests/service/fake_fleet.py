@@ -56,6 +56,9 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
             state["floor"] = state["day"]
         return cls(state)
 
+    def prepare_reads(self) -> None:
+        """Nothing to work out: the stand-in reads only the present."""
+
     @property
     def history_floor(self) -> int:
         """The first day the past can be read at."""

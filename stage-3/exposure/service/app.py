@@ -111,6 +111,7 @@ class Service:
                 if (again.status, again.body) != (line["status"], line["response"]):
                     print(f"journal line {line['seq']} replayed as {again.status}, first "
                           f"{line['status']}", file=sys.stderr)
+        state.fleet.prepare_reads()        # reads of the past cost nothing extra later
         return state
 
     # ---- the pipeline -------------------------------------------------------------------
@@ -243,6 +244,7 @@ class Service:
             state = State.from_document(document)
         except ValueError as error:
             raise invalid(f"not a document this service exported: {error}") from None
+        state.fleet.prepare_reads()
         with self.lock:
             self.journal.rebase([json.dumps(document, separators=(",", ":"),
                                             ensure_ascii=False).encode("utf-8")])
