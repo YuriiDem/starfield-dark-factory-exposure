@@ -116,6 +116,7 @@ on the host, going through Docker Desktop's port proxy.
 | 50 simultaneous `as_of` reads after each quarter: pages of 500 for days 0–49 and for days spread over the quarter, summaries, deployments | max 0.23–0.36 s, 0.27–0.36 s, 0.12–0.15 s, 0.12–0.15 s | 1 s per request |
 | `docker kill -s KILL` at day 90 of a largest shared quarter, then `docker start` | healthy after 4.7 s, export unchanged, 7,317 completed responses kept, the last request replays identically. The quarter then finished and passed its audit. | 60 s, every sent response stays true |
 | Export / import of that state (30.9 MB) | 2.1 s / 5.5 s | 10 s |
+| 50 simultaneous `as_of` pages of 500 over 50 days not read since the state was loaded, right after an import and right after a restart (largest shared quarter 806, 31 MB; `inspector/probes/cold_s3.py`) | max 0.22–0.26 s (was 2.1–2.7 s before `prepare_reads`); import 5.4 s; restart healthy in 3.6 s | 1 s per request, 10 s import |
 | Before the fixes in this folder: checkpoints written in one go every 1,000 lines | journal `fsync` up to 510 ms while a 30 MB checkpoint was fsynced, and two of four largest quarters had a scan over 1 s. A full GC over ~2.1 million objects took 530–575 ms. | — |
 
 Requests slower than 0.25 s are logged on stderr with their lock wait, work and disk time
