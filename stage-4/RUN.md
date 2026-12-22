@@ -1,6 +1,6 @@
-# Exposure — stage 3
+# Exposure — stage 4
 
-The HTTP service of `challenges/exposure/spec/stage-1.md`, `stage-2.md` and `stage-3.md`.
+The HTTP service of `challenges/exposure/spec/stage-1.md` to `stage-4.md`.
 
 - **What it tracks:** which software each deployment runs, in four ecosystems (`plain`,
   `wren`, `heron`, `crane`), which advisories it is exposed to, and through which top-level
@@ -8,17 +8,22 @@ The HTTP service of `challenges/exposure/spec/stage-1.md`, `stage-2.md` and `sta
 - **Plans:** a daily patch plan that keeps every requirement between packages holding.
   Upgrades of one package to one version share a slot.
 - **The past:** exposures, the summary and deployments can be read as they stood at the end
-  of an earlier day (`as_of`).
-- **Dashboard:** an operations dashboard at `/dashboard`. Python 3.12 standard library only: the image installs
-nothing and needs no network at run time.
+  of an earlier day (`as_of`), as known now or as known at the end of a later day (`known`).
+- **Revisions and late news:** the feed amends and withdraws advisories and flags exploits
+  from an earlier day (`since`). Scans may arrive up to 14 days late and rewrite the days
+  they cover. Teams accept the risk of an exposure until a day.
+- **Dashboard:** an operations dashboard at `/dashboard`.
+
+Python 3.12 standard library only: the image installs nothing and needs no network at run
+time.
 
 ## Build and start
 
-From this folder (`stage-3/`):
+From this folder (`stage-4/`):
 
 ```sh
-docker build -t exposure-stage-3 .
-docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-3
+docker build -t exposure-stage-4 .
+docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-4
 curl http://localhost:8080/health        # {"status":"ok"} once ready
 ```
 
@@ -41,11 +46,16 @@ python -m pytest tests          # needs pytest; the service itself needs nothing
 ```
 
 - `tests/service/` checks the HTTP layer (routing, callers, validation, check order, retries,
-  tokens, durability, export/import including stage-1 documents, yanks, freezes, the server)
-  against a stand-in fleet. `test_dashboard.py` drives the dashboard in Chromium through
+  tokens, durability, export/import including stage-3 documents, yanks, freezes,
+  amendments, withdrawals, acceptances, `since` and `known`, the server) against a stand-in
+  fleet. `test_dashboard.py` drives the dashboard in Chromium through
   Playwright and is skipped when Playwright is not installed
   (`pip install playwright && python -m playwright install chromium`).
-- `tests/domain/` checks the domain engine.
+- `tests/domain/` checks the domain engine (`test_stage4.py`: late scans, revisions, flags
+  found late, acceptances, `known`).
+- `tools/quarter_loss.py --tests <kickoff>/challenges/exposure/test --profile <profile>`
+  plays world_4 quarters in-process with this planner and with the stage-4 starting
+  policy, audits each, and prints the losses (see `tools/RUN.md`).
 
 ## Layout
 
@@ -61,22 +71,29 @@ python -m pytest tests          # needs pytest; the service itself needs nothing
 | `exposure/service/journal.py` | Durable storage: base document, journal, checkpoints |
 | `exposure/service/state.py` | The whole state and its export/import document |
 | `exposure/service/dashboard/` | The dashboard page, script and stylesheet, served at `/dashboard` |
-| `exposure/domain/` | The domain engine: versions, fleet, exposures, risk, plans |
+| `exposure/domain/fleet.py` | The domain: every operation and read, sequence numbers, `known` cutoffs |
+| `exposure/domain/timeline.py` | One deployment's exposures replayed moment by moment (stage 4) |
+| `exposure/domain/` (others) | Versions, catalog (advisories with revisions), deployments (scans by moment), planner, state document |
 
 ## How a request is handled
 
 1. Route: unknown path `404 not_found`, known path with another method
    `405 method_not_allowed`.
 2. `Authorization: Bearer <token>`: missing or unknown `401 unauthenticated`.
-3. Caller rights: `403 forbidden` (feed: releases, yanks, advisories, exploited flags; scanner:
-   scans; team: its own deployments, exposures and freezes; ops: plans, changes, freezes,
-   tokens and every read).
+3. Caller rights: `403 forbidden` (feed: releases, yanks, advisories, amendments,
+   withdrawals, exploited flags; scanner: scans; team: its own deployments, exposures,
+   freezes and acceptances; ops: plans, changes, freezes, acceptances, tokens and every
+   read).
 4. Path ids: unknown, or another team's deployment to a team, `404 not_found`.
-5. Body, then `Idempotency-Key` (1 to 200 characters): `422 validation_failed`. Then the
-   deployment a freeze names: unknown, or another team's to a team, `404 not_found`.
+5. Body, then `Idempotency-Key` (1 to 200 characters): `422 validation_failed`. An
+   amendment's ranges are checked in its advisory's ecosystem here. Then the deployment a
+   freeze or an acceptance names: unknown, or another team's to a team, `404 not_found`.
 6. Repeated key: same path and equal JSON body returns the first response, status and body;
    otherwise `409 idempotency_key_reuse`.
-7. `409 stale_time` for a `day` below the highest accepted day, then the state checks.
+7. `409 stale_time` for a `day` below the highest accepted day (a scan: more than 14 below,
+   or before the highest day of an imported stage-3 document), then the state checks
+   (`withdrawn`, `already_exploited`, `before_publication`, `not_exposed`, and the earlier
+   ones).
 
 Every response from step 6 on is recorded under (caller, key). Callers are `feed`, `scanner`,
 `ops` and each team, so keys survive a new token.
@@ -132,21 +149,25 @@ python tests/service/measure_publish.py http://127.0.0.1:18080
 
 ## Export and import
 
-`GET /_test/export` returns `{"format": "exposure-state", "version": 2, "fleet": ...,
+`GET /_test/export` returns `{"format": "exposure-state", "version": 4, "fleet": ...,
 "tokens": ..., "retries": ..., "digest": ...}`. `digest` is the SHA-256 of the canonical JSON
 of the other fields. `POST /_test/import` refuses anything whose format, version, digest or
 structure does not hold (`422`, nothing changes). It replaces the whole state: fleet, tokens
 held and ever held, completed responses and the highest accepted day.
 
-It also accepts documents exported by the stage-2 service (`"version": 2`) and the stage-1
-service (`"version": 1`), which use the same envelope and digest.
+The fleet section holds facts, not derived exposures. It has deployments with their settings
+and their scans by moment (day, sequence number), releases, yanks, and advisories with their
+revisions, withdrawal and exploit flag. It also has acceptances, changes, freezes, plans, the
+sequence numbers and the floors. Exposures are worked out again from the facts on import and
+on start.
 
-- **Stage-2 document:** releases require nothing and ecosystems are kept. The past can be read
-  only from the document's highest day on. An earlier `as_of` is `422`, and at that day the
-  imported state is what is shown.
-- **Stage-1 document:** every package is in `plain`, and there are no yanks or freezes.
+It also accepts a document exported by the stage-3 service (`"version": 3`, same envelope and
+digest). Its scans, publications and exploit flags are numbered in day order. Its advisories
+were never amended or withdrawn, and it has no acceptances. A scan dated before its highest
+day is `409 stale_time`, and a `known` before that day is `422`. The `as_of` floor it had is
+kept. Documents of stages 1 and 2 are not read any more (`422`).
 
-Either way the quarter goes on from the exported day. Completed responses are kept byte for
+The quarter goes on from the exported day. Completed responses are kept byte for
 byte, so a retry of a request made before the export gets exactly the earlier answer.
 
 ## Dashboard
@@ -177,7 +198,7 @@ Element ids for checks (`data-testid`): `dashboard-token`, `dashboard-open`,
 `-package`, `-version`, `-due` and `-state` cells. Each row also shows the exposure's
 top-level packages in a `-via` cell (an extra, decision F6).
 
-## Readings of the spec (conductor decisions D1-D17, E1-E10 and F1-F7, plus these)
+## Readings of the spec (conductor decisions D1-D17, E1-E10, F1-F7 and H1-H7, plus these)
 
 - A JSON body with the same field twice, `NaN`/`Infinity`, or a body that is not UTF-8 is
   `422 validation_failed`.
@@ -202,3 +223,15 @@ top-level packages in a `-via` cell (an extra, decision F6).
   day of an imported stage-2 document) or above the highest accepted day. It is checked after
   `deployment_id`, `limit`, `after` and `ecosystem`. A team may read its own deployments and
   exposures as of a day. `GET /summary` stays ops only.
+- `since` on an exploit flag is an integer from 0 to the flag's `day` (`422` otherwise). A
+  withdrawn advisory is checked first (`409 withdrawn`), then `already_exploited`, then
+  `before_publication`.
+- An amendment's `ranges` replace all of the advisory's ranges, and its `severity` replaces
+  the severity. A field left out keeps its value.
+- `known` is written in decimal digits and needs `as_of`. It is checked after `as_of`, and
+  must lie from `as_of` (and the floor of an imported stage-3 document) to the highest
+  accepted day. `known` equal to the highest day reads as now. `GET /deployments` ignores
+  `known`.
+- Every accepted request gets a sequence number. A token change counts as a request, since
+  "known at the end of day K" stops at the first request accepted with a day after K.
+
