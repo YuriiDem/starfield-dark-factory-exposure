@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\Users\\yurii\\starfield\\band-work\\result",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 1264,
+      "cache_write": 8191868,
+      "cache_read": 140787455,
+      "output": 414851,
+      "first": "2026-12-19T14:01:29.441Z",
+      "last": "2026-12-22T15:26:04.082Z",
+      "sessions": 2
+    },
+    "claude-opus-5-5": {
+      "input": 1720,
+      "cache_write": 10003501,
+      "cache_read": 319681046,
+      "output": 817461,
+      "first": "2026-12-19T14:04:29.680Z",
+      "last": "2026-12-22T14:44:48.221Z",
+      "sessions": 2
+    }
+  }
+}
