@@ -1,26 +1,38 @@
 # Dark Factory: Exposure track
 
-Entry for the Starfield x BAND "Dark Factory" hackathon, track **Exposure**.
+Entry for the Starfield x BAND "Dark Factory" hackathon, track **Exposure**: a backend that tracks
+which deployed software is exposed to published security advisories and plans what to upgrade each
+day.
 
 - Track: `exposure`
 - Stages: 1 to 4. Each stage folder was accepted by the inspector seat on a named commit and
-  reads "claimed stage: N" in an isolated `harness check` run.
+  reads "claimed stage: N" in an isolated `harness run` on the shipped checks.
 
 Four coding-agent seats in Band Desktop (a conductor, two builders and an inspector) built the
 service stage by stage from one dispatch message. Every commit under `stage-N/` was made by a
-seat. The only human commit is the seat mandates.
+seat. The human commits hold only the seat mandates, the documents and the logs.
 
 **Disclosure about human input.** The room contains 12 human messages, not one. The first is the
-dispatch. The other eleven only say that work stopped (a Band server outage, a laptop power loss,
-then repeated subscription usage limits) and ask the seats to carry on; they add no requirement,
-design choice or verdict. This does not meet the "dispatch is the only human input" rule, and we
-are saying so up front. See `FACTORY.md`.
+dispatch. The other eleven only say that work stopped (an interrupted session with Band server
+errors, then repeated subscription usage limits) and ask the seats to carry on; they add no
+requirement, design choice or verdict. In addition, Builder B was stopped by the owner in its own
+session during stage 3 and never rejoined, so Builder A made the last stage 3 domain commits and
+built stage 4 alone. This does not meet the "dispatch is the only human input" rule, and we are
+saying so up front. See `FACTORY.md`.
+
+## Results
+
+- All four stage folders pass the shipped checks in isolated mode. These checks are only part of
+  the judges' tests.
+- Quarter loss at stage 4 is 54–65% below the starting policy, on seeds nobody tuned on.
+- The inspector rejected five commits; each rejection changed the code.
+- The run took about 73 hours, long waits included. Band Desktop shows $176 for the room.
 
 ## Contents
 
 | Path | What it is |
 |---|---|
-| `FACTORY.md` | The factory: seats, how work flows, failures caught, cost and time, what we would change |
+| `FACTORY.md` | The factory: seats, design choices, how work flows, failures caught, cost and time, what we would change |
 | `mandates/` | One generic mandate per seat; each starts with its harness, model and effort |
 | `room.json` | The full Band room session of the submitted run, downloaded unchanged |
 | `usage.json` | Tokens and time per model, from `python -m harness usage` |

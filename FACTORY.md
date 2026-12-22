@@ -32,6 +32,22 @@ Seats load the host's `~/.claude` hooks (a status hook and Band's own); there wa
 `CLAUDE.md`. A small wrapper, `run_check.py`, kept on the host outside this repository, serialised
 harness runs with a lock file so seats did not overload one machine.
 
+## Design choices and why
+
+- **A coordinator that writes no product code.** One seat holds the requirement list, the
+  decisions and the definition of done, so the builders work from the same reading of the spec.
+- **Two builders with separate files and worktrees.** The work can run in parallel without two
+  seats editing the same file. Builder A owned the service layer and Builder B the domain engine.
+- **A separate inspector.** The seat that accepts a commit did not write it. It builds from clean,
+  writes its own probes and measures limits, because the shipped checks cover only part of the
+  requirements. The first rejected commit had passed the shipped stage 1 checks.
+- **Acceptance of a named commit.** "Stage done" refers to one hash, so a later change cannot
+  slip in unreviewed.
+- **Models.** Opus 5.5 went to the two seats that write code, the cheaper Sonnet 5.5 to
+  coordination and review.
+- **One owner for each shared concern.** The conductor names it before parallel work starts, so
+  two seats do not each assume that the other handles validation, errors or durability.
+
 ## How work flowed
 
 1. The conductor read a stage's requirements only when that stage started, wrote the numbered
@@ -44,28 +60,49 @@ harness runs with a lock file so seats did not overload one machine.
 4. A stage was final only on an ACCEPT for a named commit; the conductor then copied the folder
    forward and opened the next stage.
 
-Results (isolated `harness check`, "claimed stage" line for each stage): stages 1 to 4 accepted;
-quarter loss 52–59% below the starting policy on the supplied seeds; slowest request on the
-largest 180-day quarter 0.26 s at the final commit.
+Results: the inspector accepted stages 1 to 4, and each reads "claimed stage: N" in an isolated
+`harness run` on the shipped checks, which are only part of the judges' tests. Quarter loss below
+the starting policy, on seeds nobody tuned on:
+
+| Stage | Accepted commit | Loss below the starting policy |
+|---|---|---|
+| 1 | `9c04aca` | 52.9–54.4% |
+| 2 | `e640019` | 59.9% default size, 63.2% largest |
+| 3 | `883ee71` | 65.9% standard, 69.4% shared, 69.0% staggered |
+| 4 | `57c54a2` | 64.8% standard, 56.5% shared, 64.9% staggered, 54.1% interrupted |
+
+The stage 4 starting policy is Builder A's own implementation of the one the spec describes. The
+slowest request in the four largest 180-day stage 4 quarters took 0.52 s against the 1 s limit.
+Known risk: the first burst of 50 pages for different past days after idle took 0.86–0.98 s from
+the host.
 
 ## Bad results the factory caught
 
+The inspector rejected five commits, and each rejection changed the code.
+
 - **Stage 1, planner time.** The inspector rejected the first candidate: plan time grew with the
   number of releases per package (about 20 s on a skewed fleet). Builder B changed the plan cost
-  to follow held advisories instead; plan time fell to about 0.1 s.
+  to follow held advisories instead; plan time fell to about 0.1 s. A second candidate was
+  rejected for a slow summary.
 - **A false alarm withdrawn.** The inspector reported a 422 on chunked bodies, reproduced it,
   found its own probe miscounted the bytes, and withdrew the finding.
 - **Stage 3, latency tail.** Builder B traced 500 ms plan stalls to Python garbage collection over
-  about 2.1 million retained history objects; Builder A freezed the heap after each day (worst pause
+  about 2.1 million retained history objects; Builder A froze the heap after each day (worst pause
   574 ms to 76 ms in process), and the planner was reworked afterwards.
-- **Stage 4.** A reworked read path led the conductor to ask the inspector to repeat the whole
-  review, including the isolated check, on the new final hash.
+- **Stage 3, cold reads.** The inspector rejected a candidate whose first reads of past days took
+  2.1–2.7 s after a restart; Builder A reworked them before acceptance.
+- **Stage 4, late scans.** A late scan missed an advisory that was published later by day but
+  accepted earlier. The inspector's own oracle found it; the fix rebuilds on every late scan and
+  has a regression test. The final commit passed 46,978 history checks with no failure.
+- **Stage 4, final review.** A reworked read path led the conductor to ask the inspector to repeat
+  the whole review, including the isolated check, on the new final hash.
 
 ## Cost and time
 
 - Tokens (from `usage.json`, four seat sessions): Sonnet 414,851 output tokens, 140.8M cache
   reads; Opus 817,461 output tokens, 319.7M cache reads.
-- Wall clock: first dispatch 2026-12-19 14:01 UTC, final report 2026-12-22 15:26 UTC, about 73 h,
+- Spend: Band Desktop shows $176 for the room. The seats ran on a subscription login.
+- Wall clock: first dispatch 2026-12-19 14:01 UTC, final report 2026-12-22 14:44 UTC, about 73 h,
   of which most was waiting: Band server errors, a laptop power loss and sleep (about 12 h), and
   five-hour subscription usage limits.
 - Almost all token cost is cache reads: every tool call re-reads each seat's long context.
@@ -78,6 +115,11 @@ changed, check the repository and carry on. Causes: Band API errors (HTTP 500/50
 an unclean laptop shutdown; repeated five-hour subscription usage limits that ended every seat's
 turn, after which seats do not wake on their own. The messages gave no requirement, design,
 verdict or later-stage content, but they are human input beyond the dispatch.
+
+There was one more intervention, outside the room's text messages. On 21 December, during stage 3,
+the owner stopped Builder B in its own session. Builder B stayed on hold and never rejoined.
+Builder A made the last stage 3 domain commits and all of stage 4, so stage 4 was built by one
+builder and reviewed by the inspector, not shared between two builders.
 
 ## What went wrong and what we would change
 
