@@ -1,6 +1,7 @@
-"""The starting policy of the stage-3 spec ("A starting policy", on stage-1 §14 and stage 2),
-as a planner with the same signature as `exposure.domain.planner.plan_upgrades`. Used only to
-measure the real planner against."""
+"""The starting policy of the stage-3 spec ("A starting policy", on stage-1 §14 and stage 2)
+and of stage 4 (every exposure accepted on the plan's day left off: the fleet's view of open
+exposures leaves them out), as a planner with the same signature as
+`exposure.domain.planner.plan_upgrades`. Used only to measure the real planner against."""
 from __future__ import annotations
 
 from typing import Iterable

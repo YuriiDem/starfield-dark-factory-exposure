@@ -22,6 +22,7 @@ Contract with the HTTP layer (stage-1/2/3/4-plan.md, "Interface"):
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict
 from dataclasses import replace
 
 from . import graph
@@ -40,6 +41,7 @@ __all__ = ["Fleet", "DomainError"]
 MOST_REQUIRES = 10
 LATE_SCAN_DAYS = 14                 # stage 4: how far below the highest day a scan may be
 CUTOFF_CACHE = 2048                 # timelines worked out for reads of what was known
+READ_CACHE = 8                      # (day, cutoff) read groups whose rows are kept
 
 
 class OpenExposures:  # pylint: disable=too-few-public-methods
@@ -89,7 +91,8 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for deployment_id in sorted(self.deployments):     # a team's, in id order
             self._team_deployments[self.deployments[deployment_id].team_id].append(deployment_id)
         self._version = 0                            # moves on with every accepted request
-        self._rows: dict[tuple, list[dict]] = {}     # (deployment, day, cutoff) -> rows
+        self._rows: OrderedDict[tuple, dict[str, list[dict]]] = OrderedDict()
+        # (day, cutoff) -> deployment -> rows; the latest READ_CACHE groups only
         self._summaries: dict[tuple, dict] = {}      # (day, cutoff) -> summary
         self._cached_at = 0
         self._cutoff_timelines: dict[tuple[str, int], Timeline] = {}
@@ -324,6 +327,7 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             if not self.catalog.is_released(key, version):
                 raise DomainError(409, "unknown_release", f"{key[0]} {key[1]} {version} "
                                                           f"is not released")
+        late = day < self._highest            # later moments may exist: rebuild
         seq = self.accept_day(day)
         for key in deployment.packages:
             self.runners[key].discard(deployment_id)
@@ -332,9 +336,11 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             self.runners.setdefault(key, set()).add(deployment_id)
         deployment.via = graph.via(deployment.packages, self.requires)
         timeline = self.timelines.get(deployment_id)
-        if timeline is not None and (day, seq) > timeline.last:
+        if timeline is not None and not late:
             timeline.apply((day, seq), self.catalog, self.requires, running)
         else:
+            # Moments after a late scan's (advisories published or amended since, a later
+            # scan) apply to what it reports: the deployment is worked out again.
             self.timelines[deployment_id] = rebuild(deployment, self.catalog, self.requires)
         return deployment.record()
 
@@ -499,12 +505,19 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     def _rows_of(self, deployment_id: str, day: int, cutoff: int | None) -> list[dict]:
         """The rows of a deployment's exposures open at the end of `day`, by advisory id,
-        as known before request `cutoff` (None: now). Cached until the next change."""
-        key = (deployment_id, day, cutoff)
-        found = self._rows.get(key)
+        as known before request `cutoff` (None: now). Cached until the next change, for the
+        latest few days read only: a read of every past day must not keep them all."""
+        group = self._rows.get((day, cutoff))
+        if group is None:
+            group = self._rows[(day, cutoff)] = {}
+            while len(self._rows) > READ_CACHE:
+                self._rows.popitem(last=False)
+        else:
+            self._rows.move_to_end((day, cutoff))
+        found = group.get(deployment_id)
         if found is None:
             timeline = self._timeline(deployment_id, day, cutoff)
-            found = self._rows[key] = sorted(
+            found = group[deployment_id] = sorted(
                 (self._row(record, day, cutoff) for record in
                  (timeline.records if timeline is not None else ()) if record.open_at(day)),
                 key=lambda row: row["advisory_id"])

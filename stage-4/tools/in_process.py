@@ -45,14 +45,15 @@ class InProcessService:
         self.calls += 1
         fleet, parts = self.fleet, path.strip("/").split("/")
         as_of = int(params["as_of"]) if "as_of" in params else None
+        known = int(params["known"]) if "known" in params else None
         if parts == ["exposures"]:
             after = params.get("after")
             return fleet.list_exposures(ecosystem=params.get("ecosystem"),
                                         limit=int(params.get("limit", 100)),
                                         after=tuple(after.split("/")) if after else None,
-                                        as_of=as_of)
+                                        as_of=as_of, known=known)
         if parts == ["summary"]:
-            return fleet.summary(as_of)
+            return fleet.summary(as_of, known)
         if parts[0] == "deployments":
             return {"deployment": fleet.get_deployment(parts[1], as_of)}
         if parts[0] == "advisories":
@@ -81,7 +82,15 @@ class InProcessService:
             fleet.accept_day(day)
             return 200, {"token": {k: v for k, v in body.items() if k != "token"}}
         if parts[0] == "advisories" and parts[2:] == ["exploited"]:
-            return 200, {"advisory": fleet.flag_exploited(parts[1], day)}
+            return 200, {"advisory": fleet.flag_exploited(parts[1], day, body.get("since"))}
+        if parts[0] == "advisories" and parts[2:] == ["amendments"]:
+            return 200, {"advisory": fleet.amend(parts[1], day, body.get("ranges"),
+                                                 body.get("severity"))}
+        if parts[0] == "advisories" and parts[2:] == ["withdrawal"]:
+            return 200, {"advisory": fleet.withdraw(parts[1], day)}
+        if parts == ["acceptances"]:
+            return 201, {"acceptance": fleet.accept(body["deployment_id"], body["advisory_id"],
+                                                    body["until"], day)}
         if parts[0] == "deployments" and parts[2:] == ["scans"]:
             packages = [(_ecosystem(p), p["package"], p["version"]) for p in body["packages"]]
             return 200, {"deployment": fleet.scan(parts[1], day, packages)}

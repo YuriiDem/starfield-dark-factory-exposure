@@ -1,6 +1,8 @@
 """Measure the planner: play seeded quarters of the challenge's simulator against the Fleet
-in-process, once with the service's planner and once with the starting policy (spec §14),
-and print each quarter's loss (spec §11) and the slowest plan.
+in-process, once with the service's planner and once with the starting policy (spec §14, as
+the stage specs revise it; stage 4: exposures accepted on the plan's day are left off, which
+the fleet's view of open exposures already does for both), and print each quarter's loss
+(spec §11) and the slowest plan.
 
     python tools/quarter_loss.py --tests <challenges/exposure/test> --seeds 1-5 [--largest]
         [--stage 2]
@@ -45,9 +47,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tests", required=True, type=pathlib.Path,
                         help="the challenge's test folder, holding world_<stage>.py")
-    parser.add_argument("--stage", default=3, type=int, help="the simulator: world_<stage>")
+    parser.add_argument("--stage", default=4, type=int, help="the simulator: world_<stage>")
     parser.add_argument("--profile", default=None,
-                        help="stage 3: standard, shared or staggered (make_quarter's profile)")
+                        help="stage 3: standard, shared or staggered; stage 4 adds "
+                             "interrupted (make_quarter's profile)")
     parser.add_argument("--seeds", default="1-5", type=seeds)
     parser.add_argument("--largest", action="store_true", help="spec §2's largest sizes")
     args = parser.parse_args()
