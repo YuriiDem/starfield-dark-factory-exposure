@@ -22,7 +22,6 @@ Contract with the HTTP layer (stage-1/2/3/4-plan.md, "Interface"):
 from __future__ import annotations
 
 import bisect
-from collections import OrderedDict
 from dataclasses import replace
 
 from . import graph
@@ -32,7 +31,8 @@ from .deployments import Deployment
 from .errors import DomainError
 from .exposures import Exposure
 from .planner import plan_upgrades
-from .risk import EXPLOITED_FACTOR, OVERDUE_FACTOR, fix_by
+from .reads import ReadCache, add, summary_of, totals_over
+from .risk import fix_by
 from .timeline import Timeline, rebuild
 from .versions import ECOSYSTEMS, is_range, is_version
 
@@ -41,7 +41,8 @@ __all__ = ["Fleet", "DomainError"]
 MOST_REQUIRES = 10
 LATE_SCAN_DAYS = 14                 # stage 4: how far below the highest day a scan may be
 CUTOFF_CACHE = 2048                 # timelines worked out for reads of what was known
-READ_CACHE = 8                      # (day, cutoff) read groups whose rows are kept
+EAGER_DAYS = 14                     # ended days whose totals are worked out as they end
+EAGER_BACK = 400                    # past days whose totals a loaded fleet works out at once
 
 
 class OpenExposures:  # pylint: disable=too-few-public-methods
@@ -91,11 +92,9 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for deployment_id in sorted(self.deployments):     # a team's, in id order
             self._team_deployments[self.deployments[deployment_id].team_id].append(deployment_id)
         self._version = 0                            # moves on with every accepted request
-        self._rows: OrderedDict[tuple, dict[str, list[dict]]] = OrderedDict()
-        # (day, cutoff) -> deployment -> rows; the latest READ_CACHE groups only
-        self._summaries: dict[tuple, dict] = {}      # (day, cutoff) -> summary
-        self._cached_at = 0
-        self._cutoff_timelines: dict[tuple[str, int], Timeline] = {}
+        self._reads = ReadCache()
+        self._cutoff_timelines: dict[tuple, Timeline] = {}
+        self._advisory_changes = 0                   # publications, amendments, withdrawals
 
     # ---- construction and transfer ----------------------------------------------------
 
@@ -143,14 +142,16 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         refuse the request, before its change."""
         self.seq += 1
         if day > self._highest:
+            self._end_days(self._highest, min(day, self._highest + EAGER_DAYS))
             self.jumps.append((day, self.seq))
             self._highest = day
         self._version += 1
         return self.seq
 
     def prepare_reads(self) -> None:
-        """Nothing to work out ahead: reads derive from the timelines, which `restored`
-        builds when a state is read (kept for the service's start-up call)."""
+        """Work out the summary totals of every past day (the last `EAGER_BACK`) at once, so
+        that no read of the past pays for them. Call once the fleet is loaded and replayed."""
+        self._end_days(max(self.history_floor, self._highest - EAGER_BACK), self._highest)
 
     def check_day(self, day: int) -> None:
         """Raise 409 `stale_time` when `day` is below the highest accepted day."""
@@ -307,6 +308,8 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                               f"{advisory.published_day}")
         advisory.flag_seq = self.accept_day(day)
         advisory.exploited_day = day if since is None else since
+        if advisory.exploited_day < self._highest:
+            self._rewritten(set(self._exposed().get(advisory_id, ())), advisory.exploited_day)
         return advisory.record()
 
     # ---- scanner, teams and ops -------------------------------------------------------
@@ -342,6 +345,8 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             # Moments after a late scan's (advisories published or amended since, a later
             # scan) apply to what it reports: the deployment is worked out again.
             self.timelines[deployment_id] = rebuild(deployment, self.catalog, self.requires)
+        if late:
+            self._rewritten({deployment_id}, day)
         return deployment.record()
 
     def change(self, deployment_id: str, day: int, criticality: int | None = None,
@@ -427,18 +432,24 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         or at the end of day `as_of` with weights on that day, as known now or at the end
         of day `known`."""
         day, cutoff = self._read(as_of, known)
-        self._fresh()
-        found = self._summaries.get((day, cutoff))
+        if day == self._highest and cutoff is None:
+            self._now()
+            if self._reads.now_summary is None:
+                totals = [0, 0, 0, 0]
+                for deployment_id in self.deployments:
+                    add(totals, totals_over(self, self.timelines.get(deployment_id),
+                                            deployment_id, day, day + 1)[day])
+                self._reads.now_summary = summary_of(day, totals)
+            return dict(self._reads.now_summary)
+        if cutoff is None:
+            totals = [0, 0, 0, 0]
+            for deployment_id in self.deployments:
+                add(totals, self._day_totals(deployment_id, day))
+            return summary_of(day, totals)
+        found = self._reads.known.get((day, cutoff))
         if found is None:
-            totals = {"open_exposures": 0, "overdue": 0, "exploited_open": 0, "risk": 0}
-            for deployment_id in sorted(self.deployments):
-                criticality = self.deployments[deployment_id].criticality_on(day)
-                for row in self._rows_of(deployment_id, day, cutoff):
-                    totals["open_exposures"] += 1
-                    totals["overdue"] += row["overdue"]
-                    totals["exploited_open"] += row["exploited"]
-                    totals["risk"] += self._weight(row, criticality, day)
-            found = self._summaries[(day, cutoff)] = {"day": day, **totals}
+            found = self._known_summary(day, cutoff)
+            self._reads.keep_known((day, cutoff), found)
         return dict(found)
 
     def list_exposures(self, team_id: str | None = None, deployment_id: str | None = None,  # pylint: disable=too-many-arguments
@@ -456,7 +467,6 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 or (team_id is not None and self.team_of(deployment_id) != team_id)):
             raise DomainError(404, "not_found", f"no deployment {deployment_id}")
         day, cutoff = self._read(as_of, known)
-        self._fresh()
         after = None if after is None else tuple(after)
         if deployment_id is not None:
             ids = [deployment_id]
@@ -496,24 +506,83 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                               f"{self._highest}")
         return as_of, self.cutoff(known)
 
-    def _fresh(self) -> None:
-        """Drop the cached rows and summaries once a request changed anything."""
-        if self._cached_at != self._version:
-            self._rows.clear()
-            self._summaries.clear()
-            self._cached_at = self._version
+    def _now(self) -> None:
+        """Drop what reads of now kept once a request changed anything."""
+        if self._reads.now_at != self._version:
+            self._reads.now_rows.clear()
+            self._reads.now_summary = None
+            self._reads.exposed = None
+            self._reads.now_at = self._version
+
+    def _end_days(self, start: int, end: int) -> None:
+        """Work out and keep every deployment's totals of days `start` to `end` (excluded)
+        that are not kept yet: those days have ended (`end` is at most the highest day)."""
+        if start >= end:
+            return
+        for deployment_id in self.deployments:
+            kept = self._reads.totals.setdefault(deployment_id, {})
+            missing = [day for day in range(start, end) if day not in kept]
+            if missing:
+                kept.update(totals_over(self, self.timelines.get(deployment_id), deployment_id,
+                                        missing[0], missing[-1] + 1))
+
+    def _rewritten(self, deployment_ids: set[str], from_day: int) -> None:
+        """Late news changed what `deployment_ids` show from `from_day` on: drop what was kept
+        and work their totals out again."""
+        self._reads.forget(deployment_ids, from_day)
+        start = max(from_day, self.history_floor, self._highest - EAGER_BACK)
+        for deployment_id in deployment_ids:
+            if start < self._highest:
+                self._reads.totals.setdefault(deployment_id, {}).update(totals_over(
+                    self, self.timelines.get(deployment_id), deployment_id, start,
+                    self._highest))
+
+    def _day_totals(self, deployment_id: str, day: int):
+        """A deployment's totals on a past `day`, as known now (kept)."""
+        kept = self._reads.totals.setdefault(deployment_id, {})
+        found = kept.get(day)
+        if found is None:
+            found = kept[day] = totals_over(self, self.timelines.get(deployment_id),
+                                            deployment_id, day, day + 1)[day]
+        return found
+
+    def _known_summary(self, day: int, cutoff: int) -> dict:
+        """The summary of `day` as known before request `cutoff`: today's view of that day,
+        corrected for the deployments that late news changed since (a late scan from
+        `cutoff` on dated at most `day`, or an exploit flag from `cutoff` on)."""
+        flagged = {a.advisory_id for a in self.catalog.advisories.values()
+                   if a.flag_seq is not None and a.flag_seq >= cutoff
+                   and a.exploited_day <= day}
+        touched = set().union(*(self._exposed().get(a, ()) for a in flagged))
+        totals = [0, 0, 0, 0]
+        for deployment_id in self.deployments:
+            now = self._day_totals(deployment_id, day)
+            timeline = self._timeline(deployment_id, day, cutoff)
+            if timeline is not self.timelines.get(deployment_id) or deployment_id in touched:
+                now = totals_over(self, timeline, deployment_id, day, day + 1, cutoff)[day]
+            add(totals, now)
+        return summary_of(day, totals)
+
+    def _exposed(self) -> dict[str, set[str]]:
+        """Advisory id -> the deployments ever exposed to it (kept until the next change)."""
+        self._now()
+        if self._reads.exposed is None:
+            found: dict[str, set[str]] = {}
+            for deployment_id, timeline in self.timelines.items():
+                for record in timeline.records:
+                    found.setdefault(record.advisory_id, set()).add(deployment_id)
+            self._reads.exposed = found
+        return self._reads.exposed
 
     def _rows_of(self, deployment_id: str, day: int, cutoff: int | None) -> list[dict]:
         """The rows of a deployment's exposures open at the end of `day`, by advisory id,
-        as known before request `cutoff` (None: now). Cached until the next change, for the
-        latest few days read only: a read of every past day must not keep them all."""
-        group = self._rows.get((day, cutoff))
-        if group is None:
-            group = self._rows[(day, cutoff)] = {}
-            while len(self._rows) > READ_CACHE:
-                self._rows.popitem(last=False)
+        as known before request `cutoff` (None: now). Kept while nothing can change them
+        (`reads`), for the latest few days read only."""
+        if day == self._highest and cutoff is None:
+            self._now()
+            group = self._reads.now_rows
         else:
-            self._rows.move_to_end((day, cutoff))
+            group = self._reads.rows_group(day, cutoff)
         found = group.get(deployment_id)
         if found is None:
             timeline = self._timeline(deployment_id, day, cutoff)
@@ -534,12 +603,18 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         deployment = self.deployments[deployment_id]
         if not any(seq >= cutoff and scan_day <= day for scan_day, seq, _ in deployment.scans):
             return current
-        found = self._cutoff_timelines.get((deployment_id, cutoff))   # never goes stale:
-        if found is None:                                  # later requests number higher
+        # Every cutoff between the same two scans of this deployment reads the same days
+        # (later advisory changes are dated after them), so one timeline serves them all;
+        # a new advisory change makes a new one.
+        before = sum(1 for _, seq, _ in deployment.scans if seq < cutoff)
+        key = (deployment_id, before, self._advisory_changes)
+        found = self._cutoff_timelines.get(key)
+        if found is None:
             if len(self._cutoff_timelines) >= CUTOFF_CACHE:
                 self._cutoff_timelines.clear()
-            found = self._cutoff_timelines[(deployment_id, cutoff)] = rebuild(
-                deployment, self.catalog, self.requires, cutoff)
+            first_left_out = min(seq for _, seq, _ in deployment.scans if seq >= cutoff)
+            found = self._cutoff_timelines[key] = rebuild(
+                deployment, self.catalog, self.requires, scans_before=first_left_out)
         return found
 
     def _row(self, record: Exposure, day: int, cutoff: int | None) -> dict:
@@ -555,17 +630,10 @@ class Fleet:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 "exploited": exploited_day is not None and exploited_day <= day,
                 "overdue": day > due and until is None, "accepted_until": until}
 
-    def _weight(self, row: dict, criticality: int, day: int) -> int:
-        """A row's weight on `day` (§11 with stage 4: accepted is 0, severity of `day`)."""
-        if row["accepted_until"] is not None:
-            return 0
-        severity = self.catalog.advisories[row["advisory_id"]].severity_on(day)
-        return (criticality * severity * (EXPLOITED_FACTOR if row["exploited"] else 1)
-                * (OVERDUE_FACTOR if row["overdue"] else 1))
-
     def _advisory_moment(self, advisory: Advisory, at: tuple[int, int]) -> None:
         """An advisory changed at moment `at`: every deployment running its package now
         is brought up to that moment (it is later than all of theirs)."""
+        self._advisory_changes += 1
         for deployment_id in sorted(self.runners.get(advisory.key, ())):
             self.timelines[deployment_id].apply(at, self.catalog, self.requires,
                                                 advisory_id=advisory.advisory_id)

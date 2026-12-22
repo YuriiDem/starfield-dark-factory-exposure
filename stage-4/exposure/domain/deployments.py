@@ -6,6 +6,8 @@ from __future__ import annotations
 import bisect
 from dataclasses import dataclass, field
 
+from . import graph
+
 Package = tuple[str, str]                       # (ecosystem, package name)
 LONGEST_SEARCH = 7 * 60                         # days searched for the next patch day
 
@@ -29,6 +31,7 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
     settings: list[tuple[int, int, list[int]]] = field(default_factory=list)
     scans: list[tuple[int, int, dict[Package, str]]] = field(default_factory=list)
     ever_ran: set[Package] = field(default_factory=set)            # every package scanned
+    _via_of: dict = field(default_factory=dict, repr=False, compare=False)  # memo
 
     def __post_init__(self) -> None:
         if not self.settings:
@@ -69,6 +72,14 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
         self.last_scan_day = day if self.last_scan_day is None else max(self.last_scan_day,
                                                                          day)
         return latest[:2] == (day, seq)
+
+    def via_of(self, at: tuple[int, int], packages: dict[Package, str], requires) -> dict:
+        """The top-level packages of what the scan at moment `at` reported (remembered:
+        what a release requires never changes)."""
+        found = self._via_of.get(at)
+        if found is None:
+            found = self._via_of[at] = graph.via(packages, requires)
+        return found
 
     def running_at(self, at: tuple[int, int]) -> dict[Package, str] | None:
         """What the latest scan up to moment `at` reported, or None before the first."""

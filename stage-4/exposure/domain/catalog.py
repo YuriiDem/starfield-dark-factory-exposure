@@ -39,7 +39,7 @@ class Advisory:  # pylint: disable=too-many-instance-attributes
     amended_day: int | None = None
     withdrawn: Moment | None = None
     flag_seq: int | None = None
-
+    _covers: dict = field(default_factory=dict, repr=False, compare=False)  # memo
     @property
     def key(self) -> Package:
         """The advisory's package."""
@@ -65,6 +65,25 @@ class Advisory:  # pylint: disable=too-many-instance-attributes
                 break
             found = (ranges, severity)
         return found
+
+    def covers_at(self, at: Moment, version: str) -> tuple[bool, int] | None:
+        """(whether its ranges at moment `at` contain `version`, its severity then), or None
+        before publication or once withdrawn. Remembered per revision and version."""
+        if self.withdrawn is not None and self.withdrawn <= at:
+            return None
+        index = -1
+        for position, (day, seq, _, _) in enumerate(self.revisions):
+            if (day, seq) > at:
+                break
+            index = position
+        if index < 0:
+            return None
+        key = (index, version)
+        found = self._covers.get(key)
+        if found is None:
+            found = self._covers[key] = inside(self.ecosystem, version,
+                                               self.revisions[index][2])
+        return found, self.revisions[index][3]
 
     def severity_on(self, day: int) -> int:
         """The severity at the end of `day` (the publication's before it)."""
