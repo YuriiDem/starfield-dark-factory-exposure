@@ -8,6 +8,8 @@
    for an earlier day with `as_of`) on top of that state and reports the latency spread.
 3. With a container name: kills the container (SIGKILL), starts it, and reports the time to
    the first healthy response and whether the export is unchanged.
+4. From stage 4, right after that restart: 50 reads of 50 different past days at once, for
+   exposure pages, summaries, and both as known a few days later.
 """
 from __future__ import annotations
 
@@ -37,7 +39,8 @@ def play_quarter(base_url: str, world, sizes: dict) -> dict:
     return {"result": result, "world": played}
 
 
-def burst(base_url: str, played, rounds: int = 20, past_reads: bool = False) -> dict:
+def burst(base_url: str, played, rounds: int = 20, past_reads: bool = False,  # pylint: disable=too-many-arguments
+          known_reads: bool = False) -> dict:
     """Phase 2: batches of 50 requests released together by a barrier, over one shared
     connection pool, as the challenge's checks send them."""
     ops, feed, scanner = played.ops, played.feed, played.scanner
@@ -47,7 +50,12 @@ def burst(base_url: str, played, rounds: int = 20, past_reads: bool = False) -> 
                           limits=httpx.Limits(max_connections=100))
 
     def past(index: int) -> dict:
-        return {"as_of": (index * 37) % (day + 1)} if past_reads and index % 2 else {}
+        if not past_reads or index % 2 == 0:
+            return {}
+        as_of = (index * 37) % (day + 1)
+        if known_reads and index % 4 == 1:          # also as known a few days later
+            return {"as_of": as_of, "known": min(day, as_of + 3)}
+        return {"as_of": as_of}
 
     def request(index: int) -> httpx.Response:
         kind, deployment = index % 5, deployments[index % len(deployments)]
@@ -58,7 +66,8 @@ def burst(base_url: str, played, rounds: int = 20, past_reads: bool = False) -> 
             return client.get("/summary", params=past(index),
                               headers={"Authorization": f"Bearer {ops}"})
         if kind == 2:
-            return client.get(f"/deployments/{deployment}", params=past(index),
+            return client.get(f"/deployments/{deployment}",
+                              params={k: v for k, v in past(index).items() if k != "known"},
                               headers={"Authorization": f"Bearer {ops}"})
         if kind == 3:
             packages = [{**played.named(p), "version": v} for p, v in
@@ -91,6 +100,40 @@ def burst(base_url: str, played, rounds: int = 20, past_reads: bool = False) -> 
             "p99_s": round(times[int(len(times) * 0.99) - 1], 3), "max_s": round(times[-1], 3)}
 
 
+def cold(base_url: str, played) -> dict:
+    """Phase 4 (right after a restart): 50 reads of 50 different past days at once, per kind
+    of read; the slowest of each."""
+    ops, day = played.ops, played.accepted
+    client = httpx.Client(base_url=base_url, timeout=5, limits=httpx.Limits(max_connections=100))
+    kinds = {
+        "pages": lambda d: client.get("/exposures", params={"limit": 500, "as_of": d},
+                                      headers={"Authorization": f"Bearer {ops}"}),
+        "summaries": lambda d: client.get("/summary", params={"as_of": d},
+                                          headers={"Authorization": f"Bearer {ops}"}),
+        "known summaries": lambda d: client.get(
+            "/summary", params={"as_of": d, "known": min(day, d + 3)},
+            headers={"Authorization": f"Bearer {ops}"}),
+        "known pages": lambda d: client.get(
+            "/exposures", params={"limit": 500, "as_of": d, "known": min(day, d + 5)},
+            headers={"Authorization": f"Bearer {ops}"}),
+    }
+    found = {}
+    with ThreadPoolExecutor(50) as pool:
+        for offset, (name, read) in enumerate(kinds.items()):
+            barrier = threading.Barrier(50)
+
+            def timed(index: int, read=read, barrier=barrier) -> float:
+                barrier.wait()
+                started = time.monotonic()
+                resp = read(max(0, day - 1 - offset * 50 - index) % (day + 1))
+                assert resp.status_code == 200, (resp.status_code, resp.text[:200])
+                return time.monotonic() - started
+
+            found[name] = round(max(pool.map(timed, range(50))), 3)
+    client.close()
+    return found
+
+
 def kill_and_start(base_url: str, container: str) -> dict:
     """Phase 3: SIGKILL, start, time to healthy, export unchanged."""
     before = httpx.get(f"{base_url}/_test/export", timeout=30).json()
@@ -119,9 +162,12 @@ def main() -> None:
     sizes = (world if hasattr(world, "largest") else importlib.import_module("world_1")).largest()
     quarter = play_quarter(base_url, world, sizes)
     print("quarter:", quarter["result"], flush=True)
-    print("burst:", burst(base_url, quarter["world"], past_reads=int(stage) >= 3), flush=True)
+    print("burst:", burst(base_url, quarter["world"], past_reads=int(stage) >= 3,
+                          known_reads=int(stage) >= 4), flush=True)
     if len(sys.argv) > 4:
         print("restart:", kill_and_start(base_url, sys.argv[4]), flush=True)
+        if int(stage) >= 4:
+            print("cold after restart (max s):", cold(base_url, quarter["world"]), flush=True)
 
 
 if __name__ == "__main__":

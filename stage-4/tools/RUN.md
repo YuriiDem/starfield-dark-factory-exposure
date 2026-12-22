@@ -1,27 +1,51 @@
-# Domain tools, stage 3: plan quality and domain timings
+# Domain tools, stage 4: plan quality and domain timings
 
 These tools measure the domain engine (`exposure/domain`). The service does not need them at
-run time. Run every command from the `stage-3` folder.
+run time. Run every command from the `stage-4` folder. In stage 4, Builder A owns the domain,
+while Builder B is on hold. The sections after "Stage 4" are Builder B's stage-3 notes; they
+describe the planner, which stage 4 keeps.
 
 ## Unit tests
 
     python -m unittest discover -s tests/domain
 
-The tests use only the standard library (Python 3.11 or later). Last run: 59 tests, OK. The
-stage-3 cases are in `test_stage3.py`:
+Standard library only (Python 3.11 or later). Last run: 67 tests, OK. The stage-4 cases are
+in `test_stage4.py`:
 
-- requires: the record, and every refusal;
-- via: top-level packages, cycles (`[]`), and via after a rescan and as it was before;
-- bundles: the spec's three-slot example plans api, libz and worker together, and two slots
-  plan nothing; equal bundles on four deployments share their two slots;
-- rules 3 and 4 on 60 random fleets with requirements. Rule 4 is checked against a second,
-  independent copy of the simulator's exact search (`World.closing`);
-- reads of the past: every past day of a random history against what the fleet answered
-  that day (exposures, team listing, summary, deployments). Also checked: a quiet day after
-  the last request, out-of-range `as_of`, and a state round trip;
-- import of a stage-2 document: the floor, via, and continuing after it.
+- late scans: one that meets an advisory published after its day (but accepted before
+  it), one that rewrites the days up to the next scan, and the 14-day limit;
+- amendments that move coverage and fix-by days, withdrawals and the `withdrawn` refusals;
+- exploit flags found late (`since`, `before_publication`) and as known before the flag;
+- acceptances (weight 0, not overdue, `not_exposed`, plans leave them alone until `until`);
+- the range of `known`.
 
-## Plan quality: `quarter_loss.py`
+`test_state.py` covers the version-4 document round trip (every `as_of` and `known` read
+included), malformed documents, and reading a stage-3 document as facts with its floors.
+
+## Stage 4: plan quality against the stage-4 starting policy
+
+The stage-4 starting policy is stage 3's with exposures accepted on the plan's day left off.
+`OpenExposures`, the fleet's view of open exposures for planners, leaves them out for both
+planners, so `starting_policy.py` is unchanged. Every play is checked day by day by
+world_4's rules 3 and 4, its exposures, and its audit.
+
+    python tools/quarter_loss.py --tests <starfield-buildathon-2026>/challenges/exposure/test         --stage 4 --profile interrupted --seeds 1-3
+
+Measured 2026-12-22, default sizes (200 deployments, 90 days), seeds 1–3:
+
+| profile | ours | starting policy | lower by | per seed | slowest plan |
+|---|---|---|---|---|---|
+| standard | 280,979,440 | 635,200,832 | 55.8% | 47.5–60.2% | 258 ms |
+| shared | 421,332,848 | 953,635,342 | 55.8% | 48.0–64.0% | 298 ms |
+| staggered | 372,613,691 | 899,190,224 | 58.6% | 52.0–64.9% | 152 ms |
+| interrupted | 489,306,479 | 1,023,794,381 | 52.2% | 47.2–58.9% | 173 ms |
+
+The interrupted profile (teams that fail to carry out upgrades for days) needs nothing
+special: a failed upgrade leaves the exposure open, and the next plan takes it again.
+
+## Stage 3 notes (Builder B)
+
+### Plan quality: `quarter_loss.py`
 
 This tool plays seeded quarters of the challenge's simulator in-process, once with the
 service's planner and once with the stage-3 starting policy (`starting_policy.py`, the
