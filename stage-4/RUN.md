@@ -106,6 +106,10 @@ Every response from step 6 on is recorded under (caller, key). Callers are `feed
 - `journal.log`: one JSON line per completed POST since then, with the request and its response.
 - `checkpoint.json`: the fleet and tokens as of a journal line, written every 4,000 lines.
 
+The fleet's part of these documents holds the facts in moment order (scans, advisory
+revisions, flags, acceptances, sequence numbers) and each deployment's timeline. A restart
+loads them and replays only the journal lines after the checkpoint.
+
 No response is sent before its journal line has been `fsync`ed. Concurrent requests share one
 `fsync` (group commit). In the container a forked child (at nice 10) writes the checkpoint
 from a copy-on-write snapshot, so the service holds its lock only for the fork, 2–7 ms
@@ -117,8 +121,8 @@ and drops a torn last line. That line was never answered.
 
 The state lives until the next reset, so the service keeps it away from Python's cycle
 collector (`exposure/service/memory.py`). `gc.freeze()` runs after start-up and every 100
-journal lines, and a reset or import collects once and freezes again. Without this, a full
-collection over 180 days of history paused every request for about half a second.
+journal lines and after a reset or import. Without this, a full collection over 180 days of
+history paused every request for about half a second.
 
 ## Measured limits (spec §2)
 
@@ -128,13 +132,14 @@ on the host, going through Docker Desktop's port proxy.
 
 | What | Measured | Limit |
 |---|---|---|
-| Largest stage-3 quarters, played and then audited including reads of the past, client in a container on the Docker network. Quarters: standard 703, shared 703, staggered 702, staggered 704, about 24,000 requests each. | Every request under 1 s. Slowest per kind: plans 108–221 ms, scans 160–413 ms, releases up to 708 ms (once, right after a reset), everything else ≤ 165 ms. The slow writes are disk waits: the slow-request log shows lock wait 0 and work 1 ms. | 1 s per request |
-| Plans after each of those quarters, slots 100 / 300 / 1000 | 0.086–0.122 s / 0.091–0.139 s / 0.181–0.294 s | 1 s per request |
-| 50 simultaneous `as_of` reads after each quarter: pages of 500 for days 0–49 and for days spread over the quarter, summaries, deployments | max 0.23–0.36 s, 0.27–0.36 s, 0.12–0.15 s, 0.12–0.15 s | 1 s per request |
-| `docker kill -s KILL` at day 90 of a largest shared quarter, then `docker start` | healthy after 4.7 s, export unchanged, 7,317 completed responses kept, the last request replays identically. The quarter then finished and passed its audit. | 60 s, every sent response stays true |
-| Export / import of that state (30.9 MB) | 2.1 s / 5.5 s | 10 s |
-| 50 simultaneous `as_of` pages of 500 over 50 days not read since the state was loaded, right after an import and right after a restart (largest shared quarter 806, 31 MB; `inspector/probes/cold_s3.py`) | max 0.22–0.26 s (was 2.1–2.7 s before `prepare_reads`); import 5.4 s; restart healthy in 3.6 s | 1 s per request, 10 s import |
-| Before the fixes in this folder: checkpoints written in one go every 1,000 lines | journal `fsync` up to 510 ms while a 30 MB checkpoint was fsynced, and two of four largest quarters had a scan over 1 s. A full GC over ~2.1 million objects took 530–575 ms. | — |
+| Largest stage-4 quarter (`world_4.make_quarter(11, **world_4.largest())`: 300 deployments, 20 teams, 100 packages, 600 advisories with amendments and withdrawals, late scans, late exploit flags, acceptances, 180 days; 32,586 requests one at a time, then the simulator's audit; `measure_load.py … 4`) | audit passes; slowest response 0.26 s; whole run 310 s | 1 s per request |
+| 1,000 requests in batches of 50 released together on that state: exposure pages of 500, summaries and deployments, half of them as of a past day and a quarter of those as known 3 days later; scans; releases | p50 0.147 s, p99 0.305 s, max 0.335 s | 1 s per request |
+| `docker kill -s KILL`, then `docker start`, with 20,340 journal lines | healthy after 3.95 s, export unchanged | 60 s |
+| Right after that restart: 50 reads of 50 different past days at once | exposure pages max 0.41 s, summaries 0.09 s, summaries as known 3 days later 0.53 s, pages as known 5 days later 0.50 s | 1 s per request |
+| `docker kill -s KILL` at day 90 of a largest interrupted quarter (seed 703), then `docker start` | healthy after 4.4 s, export unchanged, 9,798 completed responses kept, the last request replays identically; the quarter then finished and passed its audit (slowest request 0.30 s) | 60 s |
+| Export / import of the state after a largest quarter (29.5 MB) | 1.4 s / 3.4–4.0 s | 10 s |
+| In-process, the largest quarter of each profile (standard, shared, staggered, interrupted; seed 1) played through the service with `world_4.audit(days="all")` | all pass; slowest request other than reset 0.19 s; reset of the full state 0.9 s | — |
+| Before the stage-4 read work: cold summary of a past day, read as known at a new cutoff, mixed burst | 0.67 s, 0.95 s, 0.995 s | — |
 
 Requests slower than 0.25 s are logged on stderr with their lock wait, work and disk time
 (`docker logs <container>`).
@@ -142,8 +147,8 @@ Requests slower than 0.25 s are logged on stderr with their lock wait, work and 
 Reproduce:
 
 ```sh
-docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-3
-python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test 3 exposure-load
+docker run -d --name exposure-load --cpus=2 --memory=3g -e PORT=8080 -p 18080:8080 exposure-stage-4
+python tests/service/measure_load.py http://127.0.0.1:18080 <kickoff>/challenges/exposure/test 4 exposure-load
 python tests/service/measure_publish.py http://127.0.0.1:18080
 ```
 

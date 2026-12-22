@@ -13,7 +13,6 @@ it, so concurrent requests share one disk flush.
 from __future__ import annotations
 
 import copy
-import json
 import os
 import sys
 import threading
@@ -247,9 +246,8 @@ class Service:
         except ValueError as error:
             raise invalid(f"not a document this service exported: {error}") from None
         state.fleet.prepare_reads()
-        with self.lock:
-            self.journal.rebase([json.dumps(document, separators=(",", ":"),
-                                            ensure_ascii=False).encode("utf-8")])
+        with self.lock:              # the body, as checked, is the document: kept as it came
+            self.journal.rebase([request.body])
             self.state = state
         memory.start_over()
         return Response(204)
