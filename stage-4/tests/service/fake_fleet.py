@@ -43,7 +43,7 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
         return copy.deepcopy(self.state)
 
     @classmethod
-    def from_state(cls, state: dict, version: int = 3) -> "FakeFleet":
+    def from_state(cls, state: dict, version: int = 4) -> "FakeFleet":
         """The fleet `to_state` gave; a version 1 state has no yanks or freezes, and the past
         of an earlier version can be read from its highest day on."""
         if not isinstance(state, dict) or "day" not in state:
@@ -52,7 +52,7 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
         if version == 1:
             state.setdefault("yanks", [])
             state.setdefault("freezes", [])
-        if version < 3:
+        if version < 4:
             state["floor"] = state["day"]
         return cls(state)
 
@@ -64,9 +64,11 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
         """The first day the past can be read at."""
         return self.state["floor"]
 
-    def _check_as_of(self, as_of) -> None:
+    def _check_as_of(self, as_of, known=None) -> None:
         if as_of is not None and not self.state["floor"] <= as_of <= self.state["day"]:
             raise DomainError(422, "validation_failed", "as_of out of range")
+        if known is not None and not as_of <= known <= self.state["day"]:
+            raise DomainError(422, "validation_failed", "known out of range")
 
     @property
     def highest_day(self) -> int:
@@ -142,15 +144,52 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
         self._refresh(day)
         return dict(self.state["advisories"][advisory_id])
 
-    def flag_exploited(self, advisory_id: str, day: int) -> dict:
+    def flag_exploited(self, advisory_id: str, day: int, since=None) -> dict:
         """Flag an advisory exploited."""
         self.check_day(day)
         advisory = self.state["advisories"][advisory_id]
+        if advisory.get("withdrawn_day") is not None:
+            raise DomainError(409, "withdrawn", "withdrawn")
         if advisory["exploited_day"] is not None:
             raise DomainError(409, "already_exploited", "flagged")
-        advisory["exploited_day"] = day
+        if since is not None and since < advisory["published_day"]:
+            raise DomainError(409, "before_publication", "before publication")
+        advisory["exploited_day"] = day if since is None else since
         self.accept_day(day)
         return dict(advisory)
+
+    def amend(self, advisory_id: str, day: int, ranges=None, severity=None) -> dict:
+        """Amend an advisory."""
+        self.check_day(day)
+        advisory = self.state["advisories"][advisory_id]
+        if advisory.get("withdrawn_day") is not None:
+            raise DomainError(409, "withdrawn", "withdrawn")
+        if ranges is not None:
+            advisory["ranges"] = ranges
+        if severity is not None:
+            advisory["severity"] = severity
+        advisory["amended_day"] = day
+        self.accept_day(day)
+        return dict(advisory)
+
+    def withdraw(self, advisory_id: str, day: int) -> dict:
+        """Withdraw an advisory."""
+        self.check_day(day)
+        advisory = self.state["advisories"][advisory_id]
+        if advisory.get("withdrawn_day") is not None:
+            raise DomainError(409, "withdrawn", "withdrawn")
+        advisory["withdrawn_day"] = day
+        self.accept_day(day)
+        return dict(advisory)
+
+    def accept(self, deployment_id: str, advisory_id: str, until: int, day: int) -> dict:
+        """Accept the risk of an open exposure."""
+        self.check_day(day)
+        if f"{deployment_id}/{advisory_id}" not in self.state["exposures"]:
+            raise DomainError(409, "not_exposed", "not exposed")
+        self.accept_day(day)
+        return {"deployment_id": deployment_id, "advisory_id": advisory_id, "from": day,
+                "until": until}
 
     def scan(self, deployment_id: str, day: int, packages: list) -> dict:
         """Replace what a deployment runs."""
@@ -210,16 +249,16 @@ class FakeFleet:  # pylint: disable=too-many-public-methods
         """The advisory record."""
         return dict(self.state["advisories"][advisory_id])
 
-    def summary(self, as_of=None) -> dict:
+    def summary(self, as_of=None, known=None) -> dict:
         """Counts only."""
-        self._check_as_of(as_of)
+        self._check_as_of(as_of, known)
         return {"day": self.state["day"], "open_exposures": len(self.state["exposures"]),
                 "overdue": 0, "exploited_open": 0, "risk": 0}
 
     def list_exposures(self, team_id=None, deployment_id=None, ecosystem=None, limit=100,  # pylint: disable=too-many-arguments
-                       after=None, as_of=None) -> dict:
+                       after=None, as_of=None, known=None) -> dict:
         """Open exposures in order."""
-        self._check_as_of(as_of)
+        self._check_as_of(as_of, known)
         rows = []
         for key in sorted(self.state["exposures"], key=lambda k: tuple(k.split("/"))):
             d, a = key.split("/")

@@ -158,17 +158,9 @@ def test_team_and_ops_keys_are_their_own(client):
 
 # ---- import of a stage-1 export -----------------------------------------------------------
 
-def test_a_stage1_document_is_imported_and_its_responses_repeat(client, tmp_path):
-    first = release(client, "1.0.0", key="before")
+def test_documents_of_stages_1_and_2_are_not_read(client):
     document = client.call("GET", "/_test/export")[1]
-    old = {k: v for k, v in document.items() if k != "digest"}
-    old["version"] = 1
-    old["fleet"] = {k: v for k, v in old["fleet"].items() if k not in ("yanks", "freezes")}
-    old["digest"] = digest_of(old)
-    assert client.call("POST", "/_test/import", old) == (204, None)
-    assert release(client, "1.0.0", key="before") == first
-    assert client.call("GET", "/_test/export")[1]["version"] == 3
-    tampered = {**old, "version": 1, "digest": "0" * 64}
-    assert code(client.call("POST", "/_test/import", tampered)) == (422, "validation_failed")
-    assert code(client.call("POST", "/_test/import", {**old, "version": True})) == \
-        (422, "validation_failed")
+    for version in (1, 2, True):
+        old = {**{k: v for k, v in document.items() if k != "digest"}, "version": version}
+        old["digest"] = digest_of(old)
+        assert code(client.call("POST", "/_test/import", old)) == (422, "validation_failed")

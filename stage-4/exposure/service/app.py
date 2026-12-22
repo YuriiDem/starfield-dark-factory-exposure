@@ -165,6 +165,8 @@ class Service:
             return execute(state, endpoint, caller, ids, request.query), self.journal.flushed
         body = endpoint.validate(validation.parse_json(request.body))
         key = validation.idempotency_key(request.headers.get("idempotency-key"))
+        if endpoint.body_check is not None:
+            endpoint.body_check(state, ids, body)
         find_ids(state, caller, {name: body[name] for name in endpoint.body_ids})
         digest = body_digest(body)
         first = state.retries.find(caller, key, request.path, digest)

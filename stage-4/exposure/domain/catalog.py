@@ -17,9 +17,16 @@ from .versions import inside, order_key
 Package = tuple[str, str]                       # (ecosystem, package name)
 
 
+Moment = tuple[int, int]                        # (day, seq): when a request took effect
+
+
 @dataclass
 class Advisory:  # pylint: disable=too-many-instance-attributes
-    """A published advisory (stage-1 spec §7)."""
+    """A published advisory (stage-1 spec §7; stage 4: amended, withdrawn, flagged late).
+
+    `revisions` is [(day, seq, ranges, severity)] in moment order, the publication first;
+    `ranges` and `severity` are the latest. `withdrawn` is the moment of its withdrawal.
+    `flag_seq` is the sequence number of the exploit flag, for reads of what was known."""
     advisory_id: str
     ecosystem: str
     package: str
@@ -28,18 +35,59 @@ class Advisory:  # pylint: disable=too-many-instance-attributes
     likelihood: int
     published_day: int
     exploited_day: int | None = None
+    revisions: list[tuple] = field(default_factory=list)
+    amended_day: int | None = None
+    withdrawn: Moment | None = None
+    flag_seq: int | None = None
 
     @property
     def key(self) -> Package:
         """The advisory's package."""
         return self.ecosystem, self.package
 
+    @property
+    def withdrawn_day(self) -> int | None:
+        """The day of the withdrawal, or None."""
+        return None if self.withdrawn is None else self.withdrawn[0]
+
+    def revise(self, day: int, seq: int, ranges: list[dict], severity: int) -> None:
+        """New ranges and severity from moment (day, seq) on (the publication first)."""
+        self.ranges, self.severity = [dict(r) for r in ranges], severity
+        self.revisions.append((day, seq, self.ranges, severity))
+
+    def covering_at(self, at: Moment) -> tuple[list[dict], int] | None:
+        """(ranges, severity) at moment `at`, or None before publication or once withdrawn."""
+        if self.withdrawn is not None and self.withdrawn <= at:
+            return None
+        found = None
+        for day, seq, ranges, severity in self.revisions:
+            if (day, seq) > at:
+                break
+            found = (ranges, severity)
+        return found
+
+    def severity_on(self, day: int) -> int:
+        """The severity at the end of `day` (the publication's before it)."""
+        found = self.revisions[0][3]
+        for revision_day, _, _, severity in self.revisions:
+            if revision_day > day:
+                break
+            found = severity
+        return found
+
+    def exploited_known(self, cutoff: int | None) -> int | None:
+        """`exploited_day` as known before the request numbered `cutoff` (None: now)."""
+        if cutoff is None or (self.flag_seq is not None and self.flag_seq < cutoff):
+            return self.exploited_day
+        return None
+
     def record(self) -> dict:
         """The advisory as the API shows it."""
         return {"advisory_id": self.advisory_id, "ecosystem": self.ecosystem,
                 "package": self.package, "ranges": [dict(r) for r in self.ranges],
                 "severity": self.severity, "likelihood": self.likelihood,
-                "published_day": self.published_day, "exploited_day": self.exploited_day}
+                "published_day": self.published_day, "exploited_day": self.exploited_day,
+                "amended_day": self.amended_day, "withdrawn_day": self.withdrawn_day}
 
 
 @dataclass
@@ -131,22 +179,27 @@ class Catalog:
         """Record an advisory (the caller checked its id is new)."""
         self.advisories[advisory.advisory_id] = advisory
         self._by_package.setdefault(advisory.key, []).append(advisory)
-        self._indexes.pop(advisory.key, None)
-        self._covering.pop(advisory.key, None)
+        self.changed(advisory.key)
+
+    def changed(self, package: Package) -> None:
+        """Forget what was worked out for a package whose advisories changed."""
+        self._indexes.pop(package, None)
+        self._covering.pop(package, None)
 
     def advisories_of(self, package: Package) -> list[Advisory]:
         """The advisories of `package`, in publication order."""
         return self._by_package.get(package, [])
 
     def covering(self, package: Package, version: str) -> frozenset[str]:
-        """The ids of the advisories of `package` whose ranges contain `version`."""
+        """The ids of the advisories of `package` whose ranges contain `version` now
+        (withdrawn advisories cover nothing)."""
         memo = self._covering.setdefault(package, {})
         key = order_key(package[0], version)
         found = memo.get(key)
         if found is None:
             found = memo[key] = frozenset(
                 a.advisory_id for a in self.advisories_of(package)
-                if inside(package[0], version, a.ranges))
+                if a.withdrawn is None and inside(package[0], version, a.ranges))
         return found
 
     # ---- the index --------------------------------------------------------------------
@@ -160,7 +213,8 @@ class Catalog:
             keys = [k for k, _ in targets]
             found = PackageIndex(keys, [v for _, v in targets],
                                  {a.advisory_id: _spans(package[0], keys, a.ranges)
-                                  for a in self.advisories_of(package)})
+                                  for a in self.advisories_of(package)
+                                  if a.withdrawn is None})
             self._indexes[package] = found
         return found
 

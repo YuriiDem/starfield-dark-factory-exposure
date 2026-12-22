@@ -8,12 +8,12 @@ from typing import Iterable
 from exposure.domain import graph
 from exposure.domain.catalog import Catalog
 from exposure.domain.deployments import Deployment
-from exposure.domain.exposures import Exposure, ExposureBook
+from exposure.domain.exposures import Exposure, OpenBook
 from exposure.domain.planner import Upgrade, _newer, _Plan  # pylint: disable=protected-access
 from exposure.domain.risk import weight
 
 
-def starting_policy(catalog: Catalog, deployments: Iterable[Deployment], book: ExposureBook,
+def starting_policy(catalog: Catalog, deployments: Iterable[Deployment], book: OpenBook,
                     day: int, slots: int) -> list[Upgrade]:
     """Rank the open exposures of deployments that may be patched today, and that some newer
     target would close, by weight (then deployment, advisory). Walk the list: for each

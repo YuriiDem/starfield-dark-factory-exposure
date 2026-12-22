@@ -1,15 +1,15 @@
-"""Stage 3: requirements, via, rules 3 and 4 with sets, reads of the past, stage-2 import."""
+"""Stage 3: requirements, via, rules 3 and 4 with sets, reads of the past."""
 import copy
 import json
 import random
 import unittest
 
 from exposure.domain.errors import DomainError
-from exposure.domain.fleet import Fleet
+from exposure.domain.fleet import Fleet, OpenExposures
 from exposure.domain.planner import plan_upgrades
 from exposure.domain.risk import weight
 from exposure.domain.versions import inside, order_key
-from helpers import fleet
+from helpers import fleet, open_of
 
 EVERY_DAY = [0, 1, 2, 3, 4, 5, 6]
 
@@ -182,7 +182,7 @@ class RulesTest(unittest.TestCase):
                 f.scan(f"d{i}", 0, [("wren", name, rng.choice(versions)) for name in names])
             day, slots = rng.randint(0, 6), rng.randint(0, 5)
             plan = [u.record() for u in plan_upgrades(
-                f.catalog, [f.deployments[d] for d in sorted(f.deployments)], f.exposures,
+                f.catalog, [f.deployments[d] for d in sorted(f.deployments)], OpenExposures(f, day),
                 day, slots)]
             self._check(f, plan, day, slots, trial)
 
@@ -214,7 +214,7 @@ class RulesTest(unittest.TestCase):
             for deployment_id, deployment in f.deployments.items():
                 if not deployment.can_patch(day):
                     continue
-                for exposure in f.exposures.of(deployment_id).values():
+                for exposure in open_of(f, deployment_id).values():
                     if (deployment_id, exposure.key) in done:
                         continue
                     advisory = f.catalog.advisories[exposure.advisory_id]
@@ -275,29 +275,3 @@ class PastTest(unittest.TestCase):
             self.assertEqual(copy_.list_exposures(as_of=day), f.list_exposures(as_of=day))
 
 
-class StageTwoImportTest(unittest.TestCase):
-    def test_floor_and_continuation(self):
-        f = bundle_fleet()
-        f.accept_day(5)
-        document = f.to_state()
-        stage_2 = {k: copy.deepcopy(v) for k, v in document.items() if k != "history"}
-        for row in stage_2["releases"]:
-            del row["requires"]
-        for row in stage_2["deployments"]:
-            del row["settings"]
-        for row in stage_2["exposures"]:
-            del row["via"], row["history"]
-        g = Fleet.from_state(stage_2, version=2)
-        self.assertEqual(g.history_floor, 5)
-        self.assertEqual(g.list_exposures()["exposures"][0]["via"], ["libz"])  # requires nothing
-        self.assertRaises(DomainError, g.summary, as_of=4)
-        self.assertEqual(g.summary(as_of=5), g.summary())
-        g.scan("d1", 7, [("wren", "libz", "1.1.0")])
-        self.assertEqual(g.summary(as_of=6)["open_exposures"], 1)
-        self.assertEqual(g.summary()["open_exposures"], 0)
-        self.assertEqual(g.get_deployment("d1", as_of=5)["last_scan_day"], 0)
-        self.assertRaises(ValueError, Fleet.from_state, document, version=2)
-
-
-if __name__ == "__main__":
-    unittest.main()

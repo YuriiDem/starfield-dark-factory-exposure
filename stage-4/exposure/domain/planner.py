@@ -32,7 +32,7 @@ from typing import Callable, Iterable
 from . import graph
 from .catalog import Catalog, Package
 from .deployments import Deployment
-from .exposures import Exposure, ExposureBook
+from .exposures import Exposure, OpenBook
 from .scoring import PairScore, Scorer
 
 PROPOSAL_SEARCH = 16        # states a proposal's bundle search may visit (rule 4's is exact)
@@ -59,7 +59,7 @@ class Upgrade:
                 "package": self.package, "version": self.version}
 
 
-def plan_upgrades(catalog: Catalog, deployments: Iterable[Deployment], book: ExposureBook,
+def plan_upgrades(catalog: Catalog, deployments: Iterable[Deployment], book: OpenBook,
                   day: int, slots: int) -> list[Upgrade]:
     """The upgrades of `day`'s plan, in (deployment_id, ecosystem, package) order."""
     scorer = Scorer(catalog, day)

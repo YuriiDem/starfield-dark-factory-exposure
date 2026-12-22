@@ -1,15 +1,14 @@
-"""The whole state of the service and its transfer document (§13, decisions D15 and E8).
+"""The whole state of the service and its transfer document (§13, decisions D15, E8 and U-R8).
 
 The document is a plain JSON object keyed by section, so a later stage can add sections:
-`{"format": "exposure-state", "version": 3, "fleet": ..., "tokens": ..., "retries": ...,
+`{"format": "exposure-state", "version": 4, "fleet": ..., "tokens": ..., "retries": ...,
 "digest": ...}`. The digest is the SHA-256 of the canonical JSON of every other field; an
 import refuses a document whose digest, format, version or structure does not hold.
 
-Stage-1 and stage-2 services exported the same envelope with `"version": 1` and `2`; such
-documents are imported too. Their fleet is read by the domain (stage 1: every package in
-`plain`; stage 2: releases require nothing, and the past can be read from the imported highest
-day on). Their completed responses are kept exactly as they were, so a retry of a request made
-before the export gets them again.
+A stage-3 service exported the same envelope with `"version": 3`; such a document is imported
+too. Its fleet is read by the domain (never amended or withdrawn, no acceptances, no scans
+dated and no reads of what was known before its highest day). Its completed responses are
+kept exactly as they were, so a retry of a request made before the export gets them again.
 """
 from __future__ import annotations
 
@@ -21,8 +20,8 @@ from .retries import Retries
 from .tokens import Tokens
 
 FORMAT = "exposure-state"
-VERSION = 3
-READABLE_VERSIONS = (1, 2, 3)   # stage 1's and stage 2's documents, and this stage's own
+VERSION = 4
+READABLE_VERSIONS = (3, 4)      # stage 3's documents, and this stage's own
 SECTIONS = ("format", "version", "fleet", "tokens", "retries", "digest")
 
 

@@ -25,9 +25,10 @@ class DaysTest(FleetTest):
 
     def test_stale_comes_before_state(self):
         f = fleet()
-        released(f, "libz", "1.0.0", day=5)
+        released(f, "libz", "1.0.0", day=20)
         self.assertRefused(409, "stale_time", f.release, "plain", "libz", "1.0.0", 1)
-        self.assertRefused(409, "stale_time", f.scan, "d1", 1, [("plain", "libz", "9.9.9")])
+        self.assertRefused(409, "stale_time", f.scan, "d1", 5, [("plain", "libz", "9.9.9")])
+        self.assertRefused(409, "unknown_release", f.scan, "d1", 6, [("plain", "libz", "9.9.9")])
 
     def test_accept_day_never_lowers(self):
         f = fleet()
@@ -43,7 +44,8 @@ class AdvisoryTest(FleetTest):
         self.assertEqual(got, {"advisory_id": "A1", "ecosystem": "plain", "package": "libz",
                                "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
                                "severity": 75, "likelihood": 120, "published_day": 3,
-                               "exploited_day": None})
+                               "exploited_day": None, "amended_day": None,
+                               "withdrawn_day": None})
         self.assertRefused(409, "already_exists", advise, f, "A1", None, "2.0.0", day=3)
         self.assertEqual(f.flag_exploited("A1", 9)["exploited_day"], 9)
         self.assertRefused(409, "already_exploited", f.flag_exploited, "A1", 10)
@@ -192,8 +194,7 @@ class ListAgainstBruteForceTest(FleetTest):
                      50, 10, 0)
         for step in range(150):
             f.scan(f"d{rng.randrange(9)}", 0, [("plain", "p", rng.choice(versions))])
-            everything = sorted((e.deployment_id, e.advisory_id)
-                                for e in f.exposures.all_open())
+            everything = sorted((d, a) for d, t in f.timelines.items() for a in t.held)
             team, one = f"t{rng.randrange(3)}", f"d{rng.randrange(9)}"
             after = rng.choice([None, (f"d{rng.randrange(10)}", f"A{rng.randrange(13)}")]
                                + everything[:1])

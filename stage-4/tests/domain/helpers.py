@@ -29,3 +29,9 @@ def advise(f: Fleet, advisory_id: str, introduced, fixed, *, package="libz", sev
     """Publish an advisory with one range."""
     return f.advise(advisory_id, ecosystem, package,
                     [{"introduced": introduced, "fixed": fixed}], severity, likelihood, day)
+
+
+def open_of(f: Fleet, deployment_id: str) -> dict:
+    """A deployment's open exposures now, by advisory id."""
+    timeline = f.timelines.get(deployment_id)
+    return {} if timeline is None else timeline.held

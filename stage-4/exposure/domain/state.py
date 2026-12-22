@@ -1,31 +1,33 @@
-"""The fleet as a JSON-able document and back (stage-1 spec §13, stage-2 and stage-3
-Upgrades). The HTTP layer wraps it in its own envelope (format, version, digest); this module
-only owns the fleet's sections.
+"""The fleet as a JSON-able document and back (stage-1 spec §13, stage-4 Upgrades). The HTTP
+layer wraps it in its own envelope (format, version, digest); this module only owns the
+fleet's sections.
 
-`load` reads this stage's document (version 3, with the history reads of the past need), a
-stage-2 service's (version 2: releases require nothing, and no reads of the past before its
-highest day) or a stage-1 service's (version 1: also every package in `plain`, no yanks or
-freezes). It checks every field it reads and every cross-reference, and raises ValueError for
-anything a `dump` could not have produced."""
+This stage's document (version 4) holds the facts: deployments with their settings and their
+scans by moment, releases, yanks, advisories with their revisions, withdrawal and exploit
+flag, acceptances, changes, freezes, plans, and the sequence numbers. Exposures are not
+stored: `Fleet.restored` works them out again from the facts.
+
+`load` also reads a stage-3 service's document (version 3). It was never amended or
+withdrawn and has no acceptances; its scans and publications get sequence numbers in day
+order. No scan may then be dated, and no read of what was known may name a day, before its
+highest day. Earlier stages' documents are not read here. `load` checks every field it reads
+and raises ValueError for anything a `dump` could not have produced."""
 from __future__ import annotations
 
 from typing import Any, Callable
 
-from . import graph
 from .catalog import Advisory
 from .deployments import Deployment
-from .exposures import Exposure
-from .ledger import FrozenTotals
 from .versions import ECOSYSTEMS, is_range, is_version
 
-SECTIONS_1 = ("highest_day", "teams", "deployments", "releases", "advisories", "exposures",
-              "scans", "changes", "plans")
-SECTIONS_2 = SECTIONS_1 + ("yanks", "freezes")
-SECTIONS = SECTIONS_2 + ("history",)
+SECTIONS_3 = ("highest_day", "teams", "deployments", "releases", "advisories", "exposures",
+              "scans", "changes", "plans", "yanks", "freezes", "history")
+SECTIONS = ("highest_day", "teams", "deployments", "releases", "yanks", "advisories",
+            "acceptances", "changes", "freezes", "plans", "sequence")
 
 
 def dump(fleet) -> dict:
-    """The fleet's state document (version 3)."""
+    """The fleet's state document (version 4)."""
     return {
         "highest_day": fleet.highest_day,
         "teams": list(fleet.team_ids),
@@ -35,99 +37,105 @@ def dump(fleet) -> dict:
                                    for q in r.requires]}
                      for (e, p), releases in fleet.catalog.releases.items()
                      for r in releases.values()],
-        "advisories": [a.record() for a in fleet.catalog.advisories.values()],
-        "exposures": [e.state() for e in fleet.exposures.closed]
-                     + [e.state() for e in fleet.exposures.all_open()],
-        "scans": [{**s, "packages": [list(p) for p in s["packages"]]} for s in fleet.scans],
+        "yanks": [dict(y) for y in fleet.catalog.yanks],
+        "advisories": [_advisory_state(a) for a in fleet.catalog.advisories.values()],
+        "acceptances": [[d, a, start, until, seq]
+                        for (d, a), rows in sorted(fleet.acceptances.items())
+                        for start, until, seq in rows],
         "changes": [dict(c, windows=None if c["windows"] is None else list(c["windows"]))
                     for c in fleet.changes],
+        "freezes": [dict(f) for f in fleet.freezes],
         "plans": [{**p, "upgrades": [dict(u) for u in p["upgrades"]]}
                   for p in fleet.plans.values()],
-        "yanks": [dict(y) for y in fleet.catalog.yanks],
-        "freezes": [dict(f) for f in fleet.freezes],
-        "history": {"floor": fleet.history_floor,
-                    "ended": [[d, totals.state()] for d, totals in sorted(fleet.ended.items())]},
+        "sequence": {"seq": fleet.seq, "jumps": [list(j) for j in fleet.jumps],
+                     "history_floor": fleet.history_floor, "scan_floor": fleet.scan_floor,
+                     "known_floor": fleet.known_floor},
     }
 
 
-def load(cls, document: Any, version: int = 3):
-    """The fleet of a state document of `version` 1, 2 or 3. ValueError when it is not one."""
+def _advisory_state(advisory: Advisory) -> dict:
+    return {"advisory_id": advisory.advisory_id, "ecosystem": advisory.ecosystem,
+            "package": advisory.package, "likelihood": advisory.likelihood,
+            "exploited_day": advisory.exploited_day, "flag_seq": advisory.flag_seq,
+            "amended_day": advisory.amended_day,
+            "revisions": [[d, s, [dict(r) for r in ranges], severity]
+                          for d, s, ranges, severity in advisory.revisions],
+            "withdrawn": None if advisory.withdrawn is None else list(advisory.withdrawn)}
+
+
+def load(cls, document: Any, version: int = 4):
+    """The fleet of a state document of `version` 3 or 4. ValueError when it is not one."""
     try:
-        if version not in (1, 2, 3):
+        if version == 3:
+            document = _from_stage_3(document)
+        elif version != 4:
             raise ValueError(f"no state document version {version!r}")
-        if version == 1:
-            document = _from_stage_1(document)
-        if version in (1, 2):
-            return _load(cls, _from_stage_2(document), earlier=True)
-        return _load(cls, document, earlier=False)
+        fleet = _load(cls, document)
+        fleet.restored()
+        return fleet
     except (KeyError, TypeError, AttributeError, IndexError) as error:
         raise ValueError(f"not a fleet state: {error!r}") from error
 
 
-def _from_stage_1(document: Any) -> dict:
-    """A stage-1 document as this stage's: every package in `plain`, no yanks or freezes.
-    Only the shape is converted here; `_load` checks everything."""
-    _require(isinstance(document, dict) and set(document) == set(SECTIONS_1), "sections")
-    plain = "plain"
-    converted = dict(document)
-    converted["deployments"] = [
-        {**row, "packages": [[plain, p, v] for p, v in row["packages"].items()]}
-        if isinstance(row, dict) and isinstance(row.get("packages"), dict) else row
-        for row in _rows(document, "deployments")]
-    converted["releases"] = [_plain(row) for row in _rows(document, "releases")]
-    converted["advisories"] = [_plain(row, after="advisory_id")
-                               for row in _rows(document, "advisories")]
-    converted["exposures"] = [_plain(row, after="advisory_id")
-                              for row in _rows(document, "exposures")]
-    converted["scans"] = [
-        {**row, "packages": [[plain, *p] if isinstance(p, list) else p
-                             for p in row["packages"]]}
-        if isinstance(row, dict) and isinstance(row.get("packages"), list) else row
-        for row in _rows(document, "scans")]
-    converted["plans"] = [
-        {**row, "upgrades": [_plain(u, after="deployment_id") for u in row["upgrades"]]}
-        if isinstance(row, dict) and isinstance(row.get("upgrades"), list) else row
-        for row in _rows(document, "plans")]
-    converted["yanks"], converted["freezes"] = [], []
-    return converted
-
-
-def _from_stage_2(document: Any) -> dict:
-    """A stage-2 document as this stage's: releases require nothing, each deployment's
-    settings start at the document's highest day, exposures get their via (filled in by
-    `_load`), and the history floor is the highest day. Only the shape is converted here."""
-    _require(isinstance(document, dict) and set(document) == set(SECTIONS_2), "sections")
+def _from_stage_3(document: Any) -> dict:  # pylint: disable=too-many-locals
+    """A stage-3 document as this stage's facts: its scans (in their order) and the
+    advisories' publications and exploit flags numbered in day order, every advisory never
+    amended or withdrawn, no acceptances, and the floors of scans and of reads of what was
+    known at its highest day. Only the shape is converted here; `_load` checks the rest."""
+    _require(isinstance(document, dict) and set(document) == set(SECTIONS_3), "sections")
     highest = document["highest_day"]
-    converted = dict(document)
-    converted["releases"] = [{**row, "requires": []} if isinstance(row, dict) else row
-                             for row in _rows(document, "releases")]
-    converted["deployments"] = [
-        {**row, "settings": [[highest, row.get("criticality"), row.get("windows")]]}
-        if isinstance(row, dict) else row for row in _rows(document, "deployments")]
-    converted["exposures"] = [{**row, "via": [], "history": []} if isinstance(row, dict)
-                              else row for row in _rows(document, "exposures")]
-    converted["history"] = {"floor": highest, "ended": []}
-    return converted
+    events = []                           # (day, kind, position, row): kinds in day order
+    for position, row in enumerate(_rows(document, "scans")):
+        _fields(row, {"deployment_id": _is_str, "day": _is_day, "packages": _is_running})
+        events.append((row["day"], 1, position, row))
+    for position, row in enumerate(_rows(document, "advisories")):
+        _require(isinstance(row, dict) and _is_day(row.get("published_day")), "advisory")
+        events.append((row["published_day"], 0, position, row))
+    scans: dict[str, list] = {}
+    revision_of: dict[str, list] = {}
+    seq = 0
+    for day, kind, _, row in sorted(events, key=lambda e: e[:3]):
+        seq += 1
+        if kind == 1:
+            scans.setdefault(row["deployment_id"], []).append(
+                [day, seq, [list(p) for p in row["packages"]]])
+        else:
+            revision_of[row["advisory_id"]] = [day, seq, row["ranges"], row["severity"]]
+    advisories = []
+    for row in _rows(document, "advisories"):
+        exploited = row["exploited_day"]
+        flag_seq = None
+        if exploited is not None:
+            seq += 1
+            flag_seq = seq
+        advisories.append({
+            "advisory_id": row["advisory_id"], "ecosystem": row["ecosystem"],
+            "package": row["package"], "likelihood": row["likelihood"],
+            "exploited_day": exploited, "flag_seq": flag_seq, "amended_day": None,
+            "revisions": [revision_of[row["advisory_id"]]], "withdrawn": None})
+    deployments = []
+    for row in _rows(document, "deployments"):
+        _require(isinstance(row, dict) and "deployment_id" in row and "settings" in row,
+                 "deployment")
+        deployments.append({"deployment_id": row["deployment_id"], "team_id": row["team_id"],
+                            "settings": row["settings"],
+                            "scans": scans.get(row["deployment_id"], [])})
+    _require(set(scans) <= {row["deployment_id"] for row in deployments},
+             "a scan of an unknown deployment")
+    history = document["history"]
+    _require(isinstance(history, dict) and _is_day(history.get("floor")), "history")
+    return {"highest_day": highest, "teams": document["teams"], "deployments": deployments,
+            "releases": document["releases"], "yanks": document["yanks"],
+            "advisories": advisories, "acceptances": [], "changes": document["changes"],
+            "freezes": document["freezes"], "plans": document["plans"],
+            "sequence": {"seq": seq, "jumps": [], "history_floor": history["floor"],
+                         "scan_floor": highest, "known_floor": highest}}
 
 
-def _plain(row: Any, after: str | None = None) -> Any:
-    """`row` with `"ecosystem": "plain"` (after the field `after`, or first)."""
-    if not isinstance(row, dict) or "ecosystem" in row:
-        return row
-    if after is None or after not in row:
-        return {"ecosystem": "plain", **row}
-    out = {}
-    for name, value in row.items():
-        out[name] = value
-        if name == after:
-            out["ecosystem"] = "plain"
-    return out
-
-
-def _load(cls, document: Any, earlier: bool):  # pylint: disable=too-many-locals,too-many-branches
-    """`earlier`: the document came from an earlier stage, so its exposures' via and
-    history are worked out here."""
+def _load(cls, document: Any):  # pylint: disable=too-many-locals,too-many-branches
     _require(isinstance(document, dict) and set(document) == set(SECTIONS), "sections")
+    highest = document["highest_day"]
+    _require(_is_day(highest), "highest_day")
     teams = document["teams"]
     _require(isinstance(teams, list) and all(isinstance(t, str) for t in teams)
              and len(set(teams)) == len(teams), "teams")
@@ -151,17 +159,14 @@ def _load(cls, document: Any, earlier: bool):  # pylint: disable=too-many-locals
     for row in _rows(document, "advisories"):
         fleet.catalog.add_advisory(_advisory(row, fleet))
     for deployment in fleet.deployments.values():
-        for key, version in deployment.packages.items():
-            _require(fleet.catalog.is_released(key, version), "running an unknown release")
-            fleet.runners.setdefault(key, set()).add(deployment.deployment_id)
-        deployment.via = graph.via(deployment.packages, fleet.requires)
-    for row in _rows(document, "exposures"):
-        fleet.exposures.restore(_exposure(row, fleet, earlier))
-    fleet.scans = [_scan(row, fleet) for row in _rows(document, "scans")]
-    for scan in fleet.scans:
-        _require(scan["day"] <= document["highest_day"], "a scan after the highest day")
-        fleet.deployments[scan["deployment_id"]].scans.append(
-            (scan["day"], {(e, p): v for e, p, v in scan["packages"]}))
+        for _, _, packages in deployment.scans:
+            for key, version in packages.items():
+                _require(fleet.catalog.is_released(key, version), "running an unknown release")
+    for row in _rows(document, "acceptances"):
+        _require(isinstance(row, list) and len(row) == 5 and fleet.has_deployment(row[0])
+                 and fleet.has_advisory(row[1]) and all(_is_day(x) for x in row[2:])
+                 and row[2] <= row[3], "acceptance")
+        fleet.acceptances.setdefault((row[0], row[1]), []).append(tuple(row[2:]))
     fleet.changes = [_change(row, fleet) for row in _rows(document, "changes")]
     for row in _rows(document, "freezes"):
         _fields(row, {"deployment_id": fleet.has_deployment, "from": _is_day,
@@ -173,92 +178,70 @@ def _load(cls, document: Any, earlier: bool):  # pylint: disable=too-many-locals
         plan = _plan(row, fleet)
         _require(plan["day"] not in fleet.plans, "two plans for a day")
         fleet.plans[plan["day"]] = plan
-    _require(_is_day(document["highest_day"]), "highest_day")
-    _restore_history(fleet, document["history"], document["highest_day"])
+    _sequence(fleet, document["sequence"], highest)
     return fleet
 
 
-def _restore_history(fleet, history: Any, highest: int) -> None:
-    _fields(history, {"floor": lambda f: _is_day(f) and f <= highest,
-                      "ended": lambda e: isinstance(e, list)})
-    fleet.history_floor = history["floor"]
-    for row in history["ended"]:
-        _require(isinstance(row, list) and len(row) == 2 and _is_day(row[0])
-                 and history["floor"] <= row[0] < highest and row[0] not in fleet.ended,
-                 "ended day")
-        fleet.ended[row[0]] = _totals(row[1])
-    _require(highest == history["floor"] or history["floor"] in fleet.ended,
-             "the totals of the floor's day")
+def _sequence(fleet, sequence: Any, highest: int) -> None:
+    _fields(sequence, {"seq": _is_day, "jumps": lambda j: isinstance(j, list) and all(
+        isinstance(x, list) and len(x) == 2 and _is_day(x[0]) and _is_day(x[1]) for x in j),
+        "history_floor": lambda f: _is_day(f) and f <= highest,
+        "scan_floor": lambda f: _is_day(f) and f <= highest,
+        "known_floor": lambda f: _is_day(f) and f <= highest})
+    jumps = [tuple(j) for j in sequence["jumps"]]
+    _require(jumps == sorted(jumps) and all(day <= highest and seq <= sequence["seq"]
+                                            for day, seq in jumps), "jumps")
+    fleet.seq, fleet.jumps = sequence["seq"], jumps
+    fleet.history_floor = sequence["history_floor"]
+    fleet.scan_floor, fleet.known_floor = sequence["scan_floor"], sequence["known_floor"]
     fleet._highest = highest                    # pylint: disable=protected-access
-
-
-def _totals(row: Any) -> FrozenTotals:
-    _fields(row, {"count": _is_pairs, "base": _is_pairs, "exploited": _is_day})
-    return FrozenTotals(dict(map(tuple, row["count"])), dict(map(tuple, row["base"])),
-                        row["exploited"])
 
 
 # ---- records ------------------------------------------------------------------------------
 
 def _deployment(row: Any, teams: set[str]) -> Deployment:
     _fields(row, {"deployment_id": _is_str, "team_id": teams.__contains__,
-                  "criticality": _is_criticality, "windows": _is_windows,
-                  "packages": _is_running, "last_scan_day": _is_optional_day,
                   "settings": lambda s: isinstance(s, list) and s != [] and all(
                       isinstance(x, list) and len(x) == 3 and _is_day(x[0])
-                      and _is_criticality(x[1]) and _is_windows(x[2]) for x in s)})
-    packages = {(e, p): v for e, p, v in row["packages"]}
-    _require(len(packages) == len(row["packages"]), "a package listed twice")
+                      and _is_criticality(x[1]) and _is_windows(x[2]) for x in s),
+                  "scans": lambda s: isinstance(s, list) and all(
+                      isinstance(x, list) and len(x) == 3 and _is_day(x[0]) and _is_day(x[1])
+                      and _is_running(x[2]) for x in s)})
     settings = [(d, c, list(w)) for d, c, w in row["settings"]]
-    _require([d for d, _, _ in settings] == sorted(d for d, _, _ in settings)
-             and settings[-1][1:] == (row["criticality"], list(row["windows"])), "settings")
-    return Deployment(row["deployment_id"], row["team_id"], row["criticality"],
-                      list(row["windows"]), packages, row["last_scan_day"], settings=settings)
+    _require([d for d, _, _ in settings] == sorted(d for d, _, _ in settings), "settings")
+    _, criticality, windows = settings[-1]
+    deployment = Deployment(row["deployment_id"], row["team_id"], criticality, list(windows),
+                            settings=settings)
+    for day, seq, packages in row["scans"]:
+        running = {(e, p): v for e, p, v in packages}
+        _require(len(running) == len(packages), "a package listed twice")
+        deployment.scanned(day, seq, running)
+    return deployment
 
 
 def _advisory(row: Any, fleet) -> Advisory:
     _fields(row, {"advisory_id": _is_str, "ecosystem": _is_ecosystem, "package": _is_str,
-                  "ranges": lambda r: isinstance(r, list) and 1 <= len(r) <= 10
-                  and all(is_range(row["ecosystem"], x) for x in r),
-                  "severity": lambda s: _is_int(s) and 0 <= s <= 100,
                   "likelihood": lambda s: _is_int(s) and 0 <= s <= 1000,
-                  "published_day": _is_day, "exploited_day": _is_optional_day})
+                  "exploited_day": _is_optional_day, "flag_seq": _is_optional_day,
+                  "amended_day": _is_optional_day,
+                  "revisions": lambda r: isinstance(r, list) and r != [] and all(
+                      isinstance(x, list) and len(x) == 4 and _is_day(x[0]) and _is_day(x[1])
+                      and isinstance(x[2], list) and 1 <= len(x[2]) <= 10
+                      and all(is_range(row["ecosystem"], y) for y in x[2])
+                      and _is_int(x[3]) and 0 <= x[3] <= 100 for x in r),
+                  "withdrawn": lambda w: w is None or (
+                      isinstance(w, list) and len(w) == 2 and all(_is_day(x) for x in w))})
     _require(not fleet.has_advisory(row["advisory_id"]), "duplicate advisory")
-    return Advisory(row["advisory_id"], row["ecosystem"], row["package"],
-                    [dict(r) for r in row["ranges"]], row["severity"], row["likelihood"],
-                    row["published_day"], row["exploited_day"])
-
-
-def _exposure(row: Any, fleet, earlier: bool) -> Exposure:
-    _fields(row, {"deployment_id": fleet.has_deployment, "advisory_id": fleet.has_advisory,
-                  "ecosystem": _is_ecosystem, "package": _is_str,
-                  "version": lambda v: is_version(row["ecosystem"], v),
-                  "opened_day": _is_day, "fix_by": _is_day, "closed_day": _is_optional_day,
-                  "via": lambda v: isinstance(v, list) and all(_is_str(x) for x in v),
-                  "history": lambda h: isinstance(h, list) and (h != []) != earlier and all(
-                      isinstance(x, list) and len(x) == 3 and _is_day(x[0])
-                      and is_version(row["ecosystem"], x[1]) and isinstance(x[2], list)
-                      for x in h)})
-    if earlier:
-        deployment = fleet.deployments[row["deployment_id"]]
-        via = deployment.via.get((row["ecosystem"], row["package"]), []) \
-            if row["closed_day"] is None else []
-        row = {**row, "via": list(via), "history": []}
-    exposure = Exposure(**{**row, "history": [list(x) for x in row["history"]]})
-    if exposure.closed_day is None:
-        deployment = fleet.deployments[exposure.deployment_id]
-        _require(exposure.advisory_id not in fleet.exposures.of(exposure.deployment_id)
-                 and deployment.packages.get(exposure.key) == exposure.version
-                 and exposure.advisory_id in fleet.catalog.covering(exposure.key,
-                                                                    exposure.version),
-                 "an open exposure that does not hold")
-    return exposure
-
-
-def _scan(row: Any, fleet) -> dict:
-    _fields(row, {"deployment_id": fleet.has_deployment, "day": _is_day,
-                  "packages": _is_running})
-    return {**row, "packages": [list(p) for p in row["packages"]]}
+    _require((row["exploited_day"] is None) == (row["flag_seq"] is None), "exploit flag")
+    first = row["revisions"][0]
+    advisory = Advisory(row["advisory_id"], row["ecosystem"], row["package"],
+                        [dict(r) for r in first[2]], first[3], row["likelihood"], first[0],
+                        row["exploited_day"], amended_day=row["amended_day"],
+                        flag_seq=row["flag_seq"])
+    for day, seq, ranges, severity in row["revisions"]:
+        advisory.revise(day, seq, ranges, severity)
+    advisory.withdrawn = None if row["withdrawn"] is None else tuple(row["withdrawn"])
+    return advisory
 
 
 def _change(row: Any, fleet) -> dict:

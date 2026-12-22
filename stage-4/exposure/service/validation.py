@@ -1,5 +1,6 @@
 """Validation of every request body, header and query the service reads (spec §3-§12 and
-stages 2 and 3: ecosystems, yanks, freezes, requirements and reading the past).
+stages 2 to 4: ecosystems, yanks, freezes, requirements, reading the past, amendments,
+withdrawals, late exploit flags, acceptances and reading what was known).
 
 Each `*_body` function takes the parsed JSON body and returns its values, or raises a 422
 `validation_failed` `ApiError`. Integers are JSON integers only: booleans, floats (even `5.0`)
@@ -209,9 +210,50 @@ def advisory_body(body) -> dict:
 
 
 def exploited_body(body) -> dict:
-    """POST /advisories/{id}/exploited (§7)."""
+    """POST /advisories/{id}/exploited (§7; stage 4: the optional `since`, a day from 0 to
+    the flag's `day`)."""
+    fields(body, "the body", ("day",), ("since",))
+    today = day(body["day"])
+    if "since" in body:
+        integer(body["since"], "since", 0, today)
+    return body
+
+
+def amendment_body(body) -> dict:
+    """POST /advisories/{id}/amendments (stage 4): `day` and at least one of `ranges` and
+    `severity`, each as in §7. The ranges are checked in the advisory's ecosystem by the
+    endpoint, which knows it."""
+    fields(body, "the body", ("day",), ("ranges", "severity"))
+    day(body["day"])
+    if "ranges" not in body and "severity" not in body:
+        raise invalid("an amendment needs ranges or severity")
+    if "ranges" in body and (not isinstance(body["ranges"], list)
+                             or not 1 <= len(body["ranges"]) <= MOST_RANGES):
+        raise invalid(f"ranges must be a list of 1 to {MOST_RANGES} ranges")
+    if "severity" in body:
+        integer(body["severity"], "severity", 0, 100)
+    return body
+
+
+def amendment_ranges(ranges: list, in_ecosystem: str) -> None:
+    """An amendment's ranges, in its advisory's ecosystem."""
+    for index, one in enumerate(ranges):
+        _range(one, index, in_ecosystem)
+
+
+def withdrawal_body(body) -> dict:
+    """POST /advisories/{id}/withdrawal (stage 4): `day` only."""
     fields(body, "the body", ("day",))
     day(body["day"])
+    return body
+
+
+def acceptance_body(body) -> dict:
+    """POST /acceptances (stage 4): `until` at least `day`."""
+    fields(body, "the body", ("deployment_id", "advisory_id", "until", "day"))
+    ident(body["deployment_id"], "deployment_id")
+    ident(body["advisory_id"], "advisory_id")
+    integer(body["until"], "until", day(body["day"]))
     return body
 
 
@@ -356,6 +398,18 @@ def as_of(value: str | None) -> int | None:
         return None
     if not value.isascii() or not value.isdigit():
         raise invalid("as_of must be a day: an integer from 0 to the highest accepted day")
+    return int(value)
+
+
+def known(value: str | None, with_as_of: int | None) -> int | None:
+    """`known` (stage 4): a day, in decimal digits, only together with `as_of`. Whether it
+    lies from `as_of` to the highest accepted day is the domain's check."""
+    if value is None:
+        return None
+    if with_as_of is None:
+        raise invalid("known needs as_of")
+    if not value.isascii() or not value.isdigit():
+        raise invalid("known must be a day from as_of to the highest accepted day")
     return int(value)
 
 

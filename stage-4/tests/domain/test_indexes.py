@@ -4,11 +4,12 @@ import random
 import unittest
 
 from exposure.domain.catalog import Advisory, Catalog
+from exposure.domain.fleet import OpenExposures
 from exposure.domain.planner import plan_upgrades
 from exposure.domain.rangemin import RangeMin
 from exposure.domain.scoring import Scorer
 from exposure.domain.versions import inside, order_key
-from helpers import fleet
+from helpers import fleet, open_of
 
 ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 
@@ -91,7 +92,7 @@ class ScorerTest(unittest.TestCase):
             scorer = Scorer(f.catalog, rng.randint(0, 6))
             index = f.catalog.index(key)
             for deployment in f.deployments.values():
-                held = f.exposures.of(deployment.deployment_id)
+                held = open_of(f, deployment.deployment_id)
                 if not held:
                     continue
                 pair = scorer.pair(deployment, key, held)
@@ -152,7 +153,7 @@ class PlanRulesTest(unittest.TestCase):
                     f.freeze(f"d{i}", 0, rng.randint(0, 9), 0)
             day, slots = rng.randint(0, 9), rng.randint(0, 6)
             plan = plan_upgrades(f.catalog, [f.deployments[d] for d in sorted(f.deployments)],
-                                 f.exposures, day, slots)
+                                 OpenExposures(f, day), day, slots)
             self._check(f, plan, day, slots, trial)
 
     def _check(self, f, plan, day, slots, trial):  # pylint: disable=too-many-arguments
@@ -175,7 +176,7 @@ class PlanRulesTest(unittest.TestCase):
             for d, deployment in f.deployments.items():
                 if not deployment.can_patch(day):
                     continue
-                for exposure in f.exposures.of(d).values():
+                for exposure in open_of(f, d).values():
                     if (d, exposure.key) in planned:
                         continue
                     advisory = f.catalog.advisories[exposure.advisory_id]

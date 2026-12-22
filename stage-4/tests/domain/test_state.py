@@ -1,9 +1,10 @@
 """The fleet's state document: a round trip keeps behaviour, a malformed one is refused, and a
-stage-1 document is read with every package in `plain`."""
+stage-3 document is read as facts with the floors of its highest day."""
 import copy
 import json
 import unittest
 
+from exposure.domain.errors import DomainError
 from exposure.domain.fleet import Fleet
 from helpers import advise, fleet, released
 
@@ -27,6 +28,11 @@ def busy_fleet() -> Fleet:
     f.scan("d3", 2, [("plain", "libz", "1.1.0")])
     f.flag_exploited("A1", 3)
     f.change("d2", 3, criticality=2, windows=[6, 0])
+    f.amend("A2", 4, severity=75)
+    f.accept("d1", "B1", 20, 5)
+    f.withdraw("H1", 6)
+    f.scan("d2", 3, [("plain", "libz", "1.0.0")])               # late
+    f.flag_exploited("B1", 7, since=2)
     return f
 
 
@@ -36,44 +42,53 @@ class StateTest(unittest.TestCase):
         document = json.loads(json.dumps(f.to_state()))
         g = Fleet.from_state(document)
         self.assertEqual(g.to_state(), f.to_state())
-        self.assertEqual(g.summary(), f.summary())
-        self.assertEqual(g.list_exposures(), f.list_exposures())
-        self.assertEqual(g.highest_day, 3)
-        for day in (4, 7):
+        for day in range(8):
+            self.assertEqual(g.summary(as_of=day), f.summary(as_of=day), day)
+            self.assertEqual(g.list_exposures(as_of=day), f.list_exposures(as_of=day), day)
+            for known in range(day, 8):
+                self.assertEqual(g.summary(as_of=day, known=known),
+                                 f.summary(as_of=day, known=known), (day, known))
+        self.assertEqual(g.highest_day, 7)
+        for day in (8, 9):
             self.assertEqual(g.plan(day, 5), f.plan(day, 5))
         scan = [("plain", "abc", "0.1.0"), ("heron", "libz", "1.1.0")]
-        self.assertEqual(g.scan("d2", 8, scan), f.scan("d2", 8, scan))
+        self.assertEqual(g.scan("d2", 9, scan), f.scan("d2", 9, scan))
         self.assertEqual(g.to_state(), f.to_state())
-        self.assertRaises(Exception, g.yank, "heron", "libz", "2.0.post1", 9)
+        self.assertRaises(DomainError, g.yank, "heron", "libz", "2.0.post1", 9)
 
     def test_refuses_what_it_did_not_write(self):
         good = busy_fleet().to_state()
         broken = []
         for mutate in (
                 lambda d: d.pop("plans"),
-                lambda d: d.pop("yanks"),
+                lambda d: d.pop("acceptances"),
                 lambda d: d.update(extra=1),
                 lambda d: d.update(highest_day=-1),
                 lambda d: d.update(highest_day=True),
                 lambda d: d["teams"].append(7),
-                lambda d: d["deployments"][0].update(criticality=9),
+                lambda d: d["deployments"][0]["settings"][0].__setitem__(1, 9),
                 lambda d: d["deployments"][0].update(team_id="nobody"),
-                lambda d: d["deployments"][0]["packages"][0].__setitem__(0, "pip"),
+                lambda d: d["deployments"][0]["scans"][0][2][0].__setitem__(0, "pip"),
+                lambda d: d["deployments"][0]["scans"][0].__setitem__(1, -1),
                 lambda d: d["deployments"].append(copy.deepcopy(d["deployments"][0])),
                 lambda d: d["releases"][0].update(version="1.0"),
                 lambda d: d["releases"][0].update(ecosystem="pip"),
                 lambda d: d["releases"].append(dict(d["releases"][0])),
-                lambda d: d["advisories"][0]["ranges"].clear(),
-                lambda d: d["advisories"][0].update(severity=101),
-                lambda d: d["exposures"][0].update(advisory_id="nope"),
-                lambda d: d["exposures"].append(dict(d["exposures"][-1])),
-                lambda d: d["scans"][0].update(packages="x"),
+                lambda d: d["advisories"][0]["revisions"][0][2].clear(),
+                lambda d: d["advisories"][0]["revisions"][0].__setitem__(3, 101),
+                lambda d: d["advisories"][0]["revisions"].clear(),
+                lambda d: d["advisories"][0].update(flag_seq=None),
+                lambda d: d["advisories"][0].update(withdrawn=[1]),
+                lambda d: d["acceptances"][0].__setitem__(0, "zz"),
+                lambda d: d["acceptances"][0].__setitem__(3, 0),
                 lambda d: d["changes"][0].update(windows=[]),
                 lambda d: d["plans"][0].update(slots=1001),
                 lambda d: d["yanks"].append(dict(d["yanks"][0])),
                 lambda d: d["yanks"][0].update(version="9.9"),
                 lambda d: d["freezes"][0].update(until=0),
                 lambda d: d["freezes"][0].update(deployment_id="zz"),
+                lambda d: d["sequence"].update(scan_floor=99),
+                lambda d: d["sequence"]["jumps"].reverse(),
         ):
             document = copy.deepcopy(good)
             mutate(document)
@@ -85,63 +100,61 @@ class StateTest(unittest.TestCase):
         self.assertEqual(broken, [])
         for junk in (None, [], "x", 1, {}):
             self.assertRaises(ValueError, Fleet.from_state, junk)
-            self.assertRaises(ValueError, Fleet.from_state, junk, version=1)
-        self.assertRaises(ValueError, Fleet.from_state, good, version=1)
+            self.assertRaises(ValueError, Fleet.from_state, junk, version=3)
+        self.assertRaises(ValueError, Fleet.from_state, good, version=3)
         self.assertRaises(ValueError, Fleet.from_state, good, version=2)
-        self.assertRaises(ValueError, Fleet.from_state, good, version=4)
 
 
-STAGE_1 = {                 # what the stage-1 service's `to_state` wrote, shape for shape
-    "highest_day": 5,
-    "teams": ["t1", "t2"],
-    "deployments": [
-        {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0],
-         "packages": {"libz": "1.0.0"}, "last_scan_day": 1},
-        {"deployment_id": "d2", "team_id": "t2", "criticality": 5, "windows": [0, 3],
-         "packages": {}, "last_scan_day": None}],
-    "releases": [{"package": "libz", "version": "1.0.0", "day": 0},
-                 {"package": "libz", "version": "1.2.0", "day": 0}],
-    "advisories": [{"advisory_id": "A1", "package": "libz",
-                    "ranges": [{"introduced": None, "fixed": "1.2.0"}], "severity": 75,
-                    "likelihood": 100, "published_day": 0, "exploited_day": 4}],
-    "exposures": [{"deployment_id": "d1", "advisory_id": "A1", "package": "libz",
-                   "version": "1.0.0", "opened_day": 1, "fix_by": 31, "closed_day": None}],
-    "scans": [{"deployment_id": "d1", "day": 1, "packages": [["libz", "1.0.0"]]}],
-    "changes": [{"deployment_id": "d2", "day": 2, "criticality": 5, "windows": None}],
-    "plans": [{"day": 3, "slots": 1, "upgrades": [
-        {"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]}],
-}
+def stage_3_document() -> dict:
+    """What a stage-3 service exported after: d1 runs libz 1.0.0 from day 1 (A1 covers it,
+    flagged on day 3), d2 ran it on day 2 and then 1.1.0 on day 4; the highest day is 6."""
+    def deployment(deployment_id, team, packages, last):
+        return {"deployment_id": deployment_id, "team_id": team, "criticality": 3,
+                "windows": [0], "packages": packages, "last_scan_day": last,
+                "settings": [[0, 3, [0]]]}
+    return {
+        "highest_day": 6, "teams": ["t1", "t2"],
+        "deployments": [deployment("d1", "t1", [["plain", "libz", "1.0.0"]], 1),
+                        deployment("d2", "t2", [["plain", "libz", "1.1.0"]], 4),
+                        deployment("d3", "t1", [], None)],
+        "releases": [{"ecosystem": "plain", "package": "libz", "version": v, "day": 0,
+                      "requires": []} for v in ("1.0.0", "1.1.0")],
+        "advisories": [{"advisory_id": "A1", "ecosystem": "plain", "package": "libz",
+                        "ranges": [{"introduced": None, "fixed": "1.1.0"}], "severity": 75,
+                        "likelihood": 10, "published_day": 0, "exploited_day": 3}],
+        "exposures": [], "changes": [], "plans": [], "yanks": [], "freezes": [],
+        "scans": [{"deployment_id": "d1", "day": 1, "packages": [["plain", "libz", "1.0.0"]]},
+                  {"deployment_id": "d2", "day": 2, "packages": [["plain", "libz", "1.0.0"]]},
+                  {"deployment_id": "d2", "day": 4, "packages": [["plain", "libz", "1.1.0"]]}],
+        "history": {"floor": 0, "ended": []},
+    }
 
 
-class StageOneTest(unittest.TestCase):
-    def test_reads_a_stage_1_document_in_plain(self):
-        f = Fleet.from_state(copy.deepcopy(STAGE_1), version=1)
-        self.assertEqual(f.highest_day, 5)
-        self.assertEqual(f.get_deployment("d1")["packages"],
-                         [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
-        row = f.list_exposures()["exposures"][0]
-        self.assertEqual((row["ecosystem"], row["fix_by"], row["exploited"]),
-                         ("plain", 31, True))
-        self.assertEqual(f.get_advisory("A1")["ecosystem"], "plain")
-        self.assertEqual(f.to_state()["plans"][0]["upgrades"][0]["ecosystem"], "plain")
-        self.assertEqual(f.summary()["risk"], 3 * 75 * 10)
-        self.assertEqual(f.plan(7, 1)["upgrades"], [
-            {"deployment_id": "d1", "ecosystem": "plain", "package": "libz",
-             "version": "1.2.0"}])
-        again = Fleet.from_state(json.loads(json.dumps(f.to_state())))
-        self.assertEqual(again.to_state(), f.to_state())
+class StageThreeTest(unittest.TestCase):
+    def test_reads_a_stage_3_document_as_facts(self):
+        g = Fleet.from_state(stage_3_document(), version=3)
+        rows = g.list_exposures()["exposures"]
+        self.assertEqual([(r["deployment_id"], r["opened_day"], r["exploited"]) for r in rows],
+                         [("d1", 1, True)])
+        self.assertEqual([r["deployment_id"] for r in
+                          g.list_exposures(as_of=3)["exposures"]], ["d1", "d2"])
+        self.assertEqual(g.get_advisory("A1")["amended_day"], None)
+        self.assertEqual(g.summary(as_of=6, known=6), g.summary())
+        self.assertRaises(DomainError, g.summary, as_of=3, known=5)       # before the floor
+        self.assertRaises(DomainError, g.scan, "d3", 5, [])               # before the floor
+        g.scan("d3", 6, [("plain", "libz", "1.0.0")])
+        g.amend("A1", 7, severity=95)
+        self.assertEqual([r["fix_by"] for r in g.list_exposures()["exposures"]], [8, 13])
+        again = Fleet.from_state(json.loads(json.dumps(g.to_state())))
+        self.assertEqual(again.list_exposures(), g.list_exposures())
 
-    def test_refuses_a_broken_stage_1_document(self):
-        for mutate in (lambda d: d.pop("plans"),
-                       lambda d: d.update(yanks=[]),
-                       lambda d: d["deployments"][0].update(packages=[["libz", "1.0.0"]]),
-                       lambda d: d["releases"][0].update(ecosystem="wren"),
-                       lambda d: d["scans"][0]["packages"][0].append("x"),
-                       lambda d: d["exposures"][0].update(version="1.2.0")):
-            document = copy.deepcopy(STAGE_1)
+    def test_a_malformed_stage_3_document_is_refused(self):
+        for mutate in (lambda d: d.pop("history"),
+                       lambda d: d["scans"][0].update(deployment_id="zz"),
+                       lambda d: d["advisories"][0].update(severity=101)):
+            document = stage_3_document()
             mutate(document)
-            with self.assertRaises(ValueError, msg=str(document)[:80]):
-                Fleet.from_state(document, version=1)
+            self.assertRaises(ValueError, Fleet.from_state, document, version=3)
 
 
 if __name__ == "__main__":

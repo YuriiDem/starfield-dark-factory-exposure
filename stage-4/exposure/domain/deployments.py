@@ -1,6 +1,6 @@
-"""Deployments (stage-1 spec §4, §8; stage-2 Freezes; stage-3 Reading the past): who owns
-them, how critical they are, when they may be patched, what their latest scan says they run,
-and how all of that stood at the end of each earlier day."""
+"""Deployments (stage-1 spec §4, §8; stage-2 Freezes; stage-3 Reading the past; stage-4 Late
+scans): who owns them, how critical they are, when they may be patched, what their scans say
+they run at each moment, and how all of that stood at the end of each earlier day."""
 from __future__ import annotations
 
 import bisect
@@ -14,8 +14,10 @@ LONGEST_SEARCH = 7 * 60                         # days searched for the next pat
 class Deployment:  # pylint: disable=too-many-instance-attributes
     """A deployment of the reset, as changed, frozen and scanned since.
 
-    `settings` is [(day, criticality, windows)] from the reset (or the import) on, and
-    `scans` is [(day, packages as scanned)], both in day order, for reads of the past."""
+    `settings` is [(day, criticality, windows)] from the reset (or the import) on, in day
+    order. `scans` is [(day, seq, packages as scanned)] in moment order: a late scan sits
+    among the earlier ones. `packages` is what the latest of them reported, and
+    `last_scan_day` the highest day among them."""
     deployment_id: str
     team_id: str
     criticality: int
@@ -25,7 +27,8 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
     freezes: list[tuple[int, int]] = field(default_factory=list)  # (from, until), inclusive
     via: dict[Package, list[str]] = field(default_factory=dict)   # top-level names per package
     settings: list[tuple[int, int, list[int]]] = field(default_factory=list)
-    scans: list[tuple[int, dict[Package, str]]] = field(default_factory=list)
+    scans: list[tuple[int, int, dict[Package, str]]] = field(default_factory=list)
+    ever_ran: set[Package] = field(default_factory=set)            # every package scanned
 
     def __post_init__(self) -> None:
         if not self.settings:
@@ -57,10 +60,24 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
             self.windows = list(windows)
         self.settings.append((day, self.criticality, list(self.windows)))
 
-    def scanned(self, day: int, packages: dict[Package, str]) -> None:
-        """What the scan of `day` reported."""
-        self.packages, self.last_scan_day = packages, day
-        self.scans.append((day, dict(packages)))
+    def scanned(self, day: int, seq: int, packages: dict[Package, str]) -> bool:
+        """What the scan at moment (day, seq) reported. Returns whether it is the latest."""
+        bisect.insort(self.scans, (day, seq, dict(packages)), key=lambda s: s[:2])
+        self.ever_ran.update(packages)
+        latest = self.scans[-1]
+        self.packages = latest[2]
+        self.last_scan_day = day if self.last_scan_day is None else max(self.last_scan_day,
+                                                                         day)
+        return latest[:2] == (day, seq)
+
+    def running_at(self, at: tuple[int, int]) -> dict[Package, str] | None:
+        """What the latest scan up to moment `at` reported, or None before the first."""
+        found = None
+        for day, seq, packages in self.scans:
+            if (day, seq) > at:
+                break
+            found = packages
+        return found
 
     def criticality_on(self, day: int) -> int:
         """The criticality at the end of `day`."""
@@ -74,8 +91,8 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
             packages, last = self.packages, self.last_scan_day
         else:
             _, criticality, windows = self._settings_on(as_of)
-            at = bisect.bisect_right([d for d, _ in self.scans], as_of) - 1
-            packages, last = (self.scans[at][1], self.scans[at][0]) if at >= 0 else ({}, None)
+            at = bisect.bisect_right([d for d, _, _ in self.scans], as_of) - 1
+            packages, last = (self.scans[at][2], self.scans[at][0]) if at >= 0 else ({}, None)
         return {"deployment_id": self.deployment_id, "team_id": self.team_id,
                 "criticality": criticality, "windows": list(windows),
                 "packages": [{"ecosystem": e, "package": p, "version": packages[(e, p)]}
@@ -84,10 +101,11 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
 
     def state(self) -> dict:
         """The deployment as stored in the state document (its freezes are stored with the
-        fleet's log of freezes, its scans with the fleet's log of scans)."""
-        return {**self.record(), "packages": [[e, p, self.packages[(e, p)]]
-                                              for e, p in sorted(self.packages)],
-                "settings": [[d, c, list(w)] for d, c, w in self.settings]}
+        fleet's log of freezes)."""
+        return {"deployment_id": self.deployment_id, "team_id": self.team_id,
+                "settings": [[d, c, list(w)] for d, c, w in self.settings],
+                "scans": [[d, s, [[e, p, v] for (e, p), v in sorted(packages.items())]]
+                          for d, s, packages in self.scans]}
 
     def _settings_on(self, day: int) -> tuple[int, int, list[int]]:
         at = bisect.bisect_right([d for d, _, _ in self.settings], day) - 1

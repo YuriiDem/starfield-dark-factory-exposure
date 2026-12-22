@@ -27,6 +27,8 @@ class Endpoint:
     retried: bool = False             # needs an Idempotency-Key (§12)
     body_ids: tuple[str, ...] = ()    # ids named in the body, checked like path ids once the
                                       # body is valid (decision E6)
+    body_check: Callable | None = None  # (state, path ids, body): checks of the body that
+                                        # need the state, still at the body step (422)
 
 
 # ---- path ids -------------------------------------------------------------------------
@@ -75,8 +77,36 @@ def post_advisory(state: State, _caller, _ids, body) -> tuple[int, dict]:
 
 
 def post_exploited(state: State, _caller, ids, body) -> tuple[int, dict]:
-    """POST /advisories/{advisory_id}/exploited (§7)."""
-    return 200, {"advisory": state.fleet.flag_exploited(ids["advisory_id"], body["day"])}
+    """POST /advisories/{advisory_id}/exploited (§7; stage 4: `since`)."""
+    advisory = state.fleet.flag_exploited(ids["advisory_id"], body["day"],
+                                          since=body.get("since"))
+    return 200, {"advisory": advisory}
+
+
+def amendment_ranges(state: State, ids, body) -> None:
+    """An amendment's ranges are checked in its advisory's ecosystem (the path names it)."""
+    if "ranges" in body:
+        ecosystem = state.fleet.catalog.advisories[ids["advisory_id"]].ecosystem
+        v.amendment_ranges(body["ranges"], ecosystem)
+
+
+def post_amendment(state: State, _caller, ids, body) -> tuple[int, dict]:
+    """POST /advisories/{advisory_id}/amendments (stage 4)."""
+    advisory = state.fleet.amend(ids["advisory_id"], body["day"], ranges=body.get("ranges"),
+                                 severity=body.get("severity"))
+    return 200, {"advisory": advisory}
+
+
+def post_withdrawal(state: State, _caller, ids, body) -> tuple[int, dict]:
+    """POST /advisories/{advisory_id}/withdrawal (stage 4)."""
+    return 200, {"advisory": state.fleet.withdraw(ids["advisory_id"], body["day"])}
+
+
+def post_acceptance(state: State, _caller, _ids, body) -> tuple[int, dict]:
+    """POST /acceptances (stage 4)."""
+    acceptance = state.fleet.accept(body["deployment_id"], body["advisory_id"], body["until"],
+                                    body["day"])
+    return 201, {"acceptance": acceptance}
 
 
 # ---- scanner and ops ------------------------------------------------------------------
@@ -137,13 +167,15 @@ def get_advisory(state: State, _caller, ids, _query) -> tuple[int, dict]:
 
 
 def get_summary(state: State, _caller, _ids, query) -> tuple[int, dict]:
-    """GET /summary (§11; stage 3: `as_of`)."""
-    return 200, state.fleet.summary(as_of=v.as_of(v.single(query, "as_of")))
+    """GET /summary (§11; stage 3: `as_of`; stage 4: `known`, checked after `as_of`)."""
+    as_of = v.as_of(v.single(query, "as_of"))
+    known = v.known(v.single(query, "known"), as_of)
+    return 200, state.fleet.summary(as_of=as_of, known=known)
 
 
 def get_exposures(state: State, caller, _ids, query) -> tuple[int, dict]:
-    """GET /exposures (§9, decisions D12, S-R4 and F2): `deployment_id` is checked before
-    `limit`, `after`, `ecosystem` and `as_of`."""
+    """GET /exposures (§9, decisions D12, S-R4, F2 and U-R5): `deployment_id` is checked
+    before `limit`, `after`, `ecosystem`, `as_of` and `known`."""
     deployment_id = v.single(query, "deployment_id")
     if deployment_id is not None:
         find_ids(state, caller, {"deployment_id": deployment_id})
@@ -151,9 +183,10 @@ def get_exposures(state: State, caller, _ids, query) -> tuple[int, dict]:
     after = v.after(v.single(query, "after"))
     ecosystem = v.ecosystem_filter(v.single(query, "ecosystem"))
     as_of = v.as_of(v.single(query, "as_of"))
+    known = v.known(v.single(query, "known"), as_of)
     listed = state.fleet.list_exposures(team_id=team_of_caller(caller),
                                         deployment_id=deployment_id, ecosystem=ecosystem,
-                                        limit=limit, after=after, as_of=as_of)
+                                        limit=limit, after=after, as_of=as_of, known=known)
     return 200, listed
 
 
@@ -168,12 +201,18 @@ ENDPOINTS = (
              True),
     Endpoint("exploited", "POST", ("advisories", "{advisory_id}", "exploited"), FEED_ONLY,
              post_exploited, v.exploited_body, True),
+    Endpoint("amendment", "POST", ("advisories", "{advisory_id}", "amendments"), FEED_ONLY,
+             post_amendment, v.amendment_body, True, body_check=amendment_ranges),
+    Endpoint("withdrawal", "POST", ("advisories", "{advisory_id}", "withdrawal"), FEED_ONLY,
+             post_withdrawal, v.withdrawal_body, True),
     Endpoint("scan", "POST", ("deployments", "{deployment_id}", "scans"),
              frozenset({"scanner"}), post_scan, v.scan_body, True),
     Endpoint("change", "POST", ("deployments", "{deployment_id}", "changes"), OPS_ONLY,
              post_change, v.change_body, True),
     Endpoint("freeze", "POST", ("freezes",), OPS_AND_TEAM, post_freeze, v.freeze_body, True,
              body_ids=("deployment_id",)),
+    Endpoint("acceptance", "POST", ("acceptances",), OPS_AND_TEAM, post_acceptance,
+             v.acceptance_body, True, body_ids=("deployment_id",)),
     Endpoint("token", "POST", ("tokens",), OPS_ONLY, post_token, v.token_body, True),
     Endpoint("plan", "POST", ("plans",), OPS_ONLY, post_plan, v.plan_body, True),
     Endpoint("get_deployment", "GET", ("deployments", "{deployment_id}"), OPS_AND_TEAM,

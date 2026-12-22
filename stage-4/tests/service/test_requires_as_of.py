@@ -99,17 +99,15 @@ def test_a_team_reads_its_own_past(client):
 
 # ---- import of a stage-2 export -----------------------------------------------------------
 
-def test_a_stage2_document_sets_the_floor(client):
+def test_a_stage3_document_is_imported_and_its_responses_repeat(client):
     advance(client, 7)
     first = client.post("/releases", {"package": "zz", "version": "9.0.0", "day": 7}, FEED,
                         key="before")
     document = client.call("GET", "/_test/export")[1]
     old = {k: v for k, v in document.items() if k != "digest"}
-    old["version"] = 2
+    old["version"] = 3
     old["digest"] = digest_of(old)
     assert client.call("POST", "/_test/import", old) == (204, None)
     assert client.post("/releases", {"package": "zz", "version": "9.0.0", "day": 7}, FEED,
                        key="before") == first
-    assert code(client.get("/summary", OPS, as_of="6")) == (422, "validation_failed")
-    assert client.get("/summary", OPS, as_of="7")[0] == 200
-    assert client.call("GET", "/_test/export")[1]["version"] == 3
+    assert client.call("GET", "/_test/export")[1]["version"] == 4
