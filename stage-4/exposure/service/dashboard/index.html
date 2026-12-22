@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Exposure · Operations dashboard</title>
+  <link rel="stylesheet" href="/dashboard/dashboard.css">
+  <script src="/dashboard/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <h1>Exposure <span class="subtitle">Operations dashboard</span></h1>
+    </div>
+  </header>
+
+  <main class="page">
+    <form id="access" class="panel access" autocomplete="off" novalidate>
+      <div class="field token-field">
+        <label for="token">Operations token</label>
+        <input id="token" data-testid="dashboard-token" type="password" spellcheck="false"
+               placeholder="Paste the ops token" aria-describedby="token-hint">
+        <p id="token-hint" class="hint">The token is sent only in the Authorization header.</p>
+      </div>
+      <div class="field">
+        <label for="ecosystem">Ecosystem</label>
+        <select id="ecosystem" data-testid="exposures-ecosystem">
+          <option value="">All ecosystems</option>
+          <option value="plain">plain</option>
+          <option value="wren">wren</option>
+          <option value="heron">heron</option>
+          <option value="crane">crane</option>
+        </select>
+      </div>
+      <div class="actions">
+        <button type="submit" data-testid="dashboard-open" class="primary">Open</button>
+        <button type="button" data-testid="dashboard-refresh" id="refresh">Refresh</button>
+      </div>
+    </form>
+
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+
+    <div id="error" class="panel error" data-testid="dashboard-error" role="alert" hidden></div>
+
+    <section id="fleet" class="fleet" aria-label="Fleet" hidden>
+      <h2 class="visually-hidden">Summary</h2>
+      <dl class="summary">
+        <div class="metric"><dt>Day</dt>
+          <dd data-testid="summary-day" id="summary-day"></dd></div>
+        <div class="metric"><dt>Open exposures</dt>
+          <dd data-testid="summary-open-exposures" id="summary-open-exposures"></dd></div>
+        <div class="metric warn"><dt>Overdue</dt>
+          <dd data-testid="summary-overdue" id="summary-overdue"></dd></div>
+        <div class="metric alert"><dt>Exploited, open</dt>
+          <dd data-testid="summary-exploited-open" id="summary-exploited-open"></dd></div>
+        <div class="metric risk"><dt>Risk</dt>
+          <dd data-testid="summary-risk" id="summary-risk"></dd></div>
+      </dl>
+
+      <div class="panel">
+        <div class="table-head">
+          <h2>Open exposures</h2>
+          <p id="exposure-count" class="hint"></p>
+        </div>
+        <table class="exposures">
+          <thead>
+            <tr>
+              <th scope="col">Deployment</th>
+              <th scope="col">Advisory</th>
+              <th scope="col">Package</th>
+              <th scope="col">Version</th>
+              <th scope="col">Via</th>
+              <th scope="col">Fix by</th>
+              <th scope="col">State</th>
+            </tr>
+          </thead>
+          <tbody id="exposures" data-testid="exposures"></tbody>
+        </table>
+        <p id="empty" class="empty" hidden>No open exposures.</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
